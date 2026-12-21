@@ -1,7 +1,12 @@
+use std::ops::ControlFlow;
+
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
-use crate::utils::arm64::{self, Ins};
+use crate::utils::arguments;
+use crate::utils::arm64::{self, Addressing, Ins};
+use crate::utils::flow::{self, Value};
 use crate::utils::image::Image;
+use crate::utils::ops::{Op, Target};
 
 // No file I/O, so it is safe to call from the entry point under the loader lock.
 pub fn open(image: &Image) -> String {
@@ -25,6 +30,9 @@ fn access_gate(image: &Image) -> String {
 }
 
 fn access(image: &Image) -> Result<usize, String> {
+    if image.arm64 && image.find(b"desktop_access_gate_blocked").is_empty() {
+        return current_access(image);
+    }
     let refs: Vec<usize> = image
         .find(b"desktop_access_gate_blocked")
         .into_iter()
@@ -103,10 +111,183 @@ fn access(image: &Image) -> Result<usize, String> {
     Ok(*target)
 }
 
+fn skips_blocked(instructions: [Ins; 3], blocked: usize, end: usize) -> bool {
+    matches!(
+        instructions,
+        [
+            Ins::And { rd, rn: 0, imm: 0xff },
+            Ins::Add { rd: 31, rn, imm: -2, flags: true },
+            Ins::BCond { cond: 0, target },
+        ] if rd == rn && target > blocked && target < end
+    )
+}
+
+fn exit_without_work(instructions: impl IntoIterator<Item = Ins>) -> bool {
+    for instruction in instructions {
+        match instruction {
+            Ins::Load {
+                rt: 19..=30,
+                rn: 31,
+                mode: Addressing::Offset,
+                simd: false,
+                size: 8,
+                ..
+            }
+            | Ins::LoadPair {
+                rt: 19..=30,
+                rt2: 19..=30,
+                rn: 31,
+                mode: Addressing::Offset,
+                simd: false,
+                size: 8,
+                ..
+            } => {}
+            Ins::Add {
+                rd: 31,
+                rn: 31,
+                imm,
+                flags: false,
+            } if imm > 0 => {}
+            Ins::Ret => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn current_access(image: &Image) -> Result<usize, String> {
+    let refs: Vec<_> = image
+        .find(b"access gate shown blocked")
+        .into_iter()
+        .flat_map(|at| image.lea_refs(at))
+        .collect();
+    let [blocked] = refs[..] else {
+        return Err(format!("access gate: blocked event not unique ({} refs)", refs.len()));
+    };
+    let (start, end) = image
+        .function_bounds(blocked)
+        .ok_or_else(|| "access gate: blocked event has no function".to_owned())?;
+    let word = |at| {
+        image.read(at, 4).map_or(Ins::Other, |word| {
+            arm64::decode(u32::from_le_bytes([word[0], word[1], word[2], word[3]]), at)
+        })
+    };
+    let calls = image.calls_in(start, end);
+    let mut found = Vec::new();
+    flow::walk::<()>(image, start, end, |insn, state| {
+        if let Op::Call(Target::Direct(target)) = insn.op
+            && insn.at + 16 <= blocked
+            && state.argument(0) == Value::Argument(0)
+            && state.argument(1) == Value::Argument(1)
+            && skips_blocked([word(insn.at + 4), word(insn.at + 8), word(insn.at + 12)], blocked, end)
+            && let Ins::BCond { target: exit, .. } = word(insn.at + 12)
+            && exit_without_work((exit..end.min(exit.saturating_add(0x80))).step_by(4).map(word))
+            && calls.iter().filter(|&&(_, called)| called == target).count() >= 2
+        {
+            found.push(target);
+        }
+        ControlFlow::Continue(())
+    });
+    found.sort_unstable();
+    found.dedup();
+    let [target] = found[..] else {
+        return Err(format!(
+            "access gate: blocked verdict not unique ({} matches)",
+            found.len()
+        ));
+    };
+    arguments::forwards(image, target, 2).map_err(|refusal| refusal.describe("access gate verdict"))?;
+    let (_, target_end) = image
+        .function_bounds(target)
+        .filter(|&(from, to)| from == target && to - from >= 8)
+        .ok_or_else(|| "access gate: verdict entry too short".to_owned())?;
+    if !crate::utils::ops::code(image, target, target_end)
+        .iter()
+        .any(|insn| insn.op == Op::Return)
+    {
+        return Err("access gate: verdict has no return".to_owned());
+    }
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::utils::arm64::Ins;
     use crate::utils::image::testing::load;
     use crate::utils::pins::Pins;
+
+    fn allowed_branch() -> [Ins; 3] {
+        [
+            Ins::And {
+                rd: 8,
+                rn: 0,
+                imm: 0xff,
+            },
+            Ins::Add {
+                rd: 31,
+                rn: 8,
+                imm: -2,
+                flags: true,
+            },
+            Ins::BCond { cond: 0, target: 0x300 },
+        ]
+    }
+
+    #[test]
+    fn verdict_two_must_branch_past_the_blocked_event_inside_its_function() {
+        assert!(super::skips_blocked(allowed_branch(), 0x200, 0x400));
+        assert!(!super::skips_blocked(allowed_branch(), 0x300, 0x400));
+        assert!(!super::skips_blocked(allowed_branch(), 0x200, 0x300));
+    }
+
+    #[test]
+    fn the_gate_comparison_must_read_the_returned_byte() {
+        let mut instructions = allowed_branch();
+        instructions[0] = Ins::And {
+            rd: 8,
+            rn: 1,
+            imm: 0xff,
+        };
+        assert!(!super::skips_blocked(instructions, 0x200, 0x400));
+        instructions = allowed_branch();
+        instructions[1] = Ins::Add {
+            rd: 31,
+            rn: 9,
+            imm: -2,
+            flags: true,
+        };
+        assert!(!super::skips_blocked(instructions, 0x200, 0x400));
+    }
+
+    #[test]
+    fn an_inverted_gate_or_a_logging_select_is_not_an_allowed_branch() {
+        let mut instructions = allowed_branch();
+        instructions[2] = Ins::BCond { cond: 1, target: 0x300 };
+        assert!(!super::skips_blocked(instructions, 0x200, 0x400));
+        instructions[2] = Ins::Csel {
+            rd: 8,
+            rn: 9,
+            rm: 10,
+            cond: 0,
+        };
+        assert!(!super::skips_blocked(instructions, 0x200, 0x400));
+    }
+
+    #[test]
+    fn an_allowed_gate_branch_cannot_reach_more_work_before_returning() {
+        assert!(super::exit_without_work([
+            Ins::Add {
+                rd: 31,
+                rn: 31,
+                imm: 32,
+                flags: false,
+            },
+            Ins::Ret
+        ]));
+        assert!(!super::exit_without_work([Ins::Bl(0x300), Ins::Ret]));
+        assert!(!super::exit_without_work([Ins::B(0x300)]));
+        assert!(!super::exit_without_work([Ins::Mov { rd: 0, imm: 2 }, Ins::Ret]));
+    }
 
     #[test]
     fn locates_the_access_fn() {

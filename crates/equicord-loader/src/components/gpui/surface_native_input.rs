@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10,11 +11,236 @@ use super::surface_pointer::{self, MouseControl, MouseEventLayout, MouseInput};
 use super::{CallbackVtable, locate, surface_resolver::x64_function};
 use crate::plugin_api::surface_classes::SurfaceEvent;
 use crate::utils::arm64::{Addressing, Ins};
+use crate::utils::flow::{self, Holder, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
+use crate::utils::ops::{self, Cond, Insn, Op, Reg, Target};
 
 const SLOT: usize = size_of::<usize>();
 const VECTOR: usize = 3 * SLOT;
+
+#[test]
+fn native_mouse_control_resolves_dispatch_and_distinct_cancellation_fields() {
+    let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
+        return;
+    };
+    let control = Control::resolve(&image).unwrap();
+    assert_ne!(control.prevent_default, control.propagate);
+    println!(
+        "verified mouse dispatcher {:#x}, Window prevent +{:#x}, App propagate +{:#x}",
+        control.dispatch - image.base,
+        control.prevent_default,
+        control.propagate
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_arm_code<T>(words: &[u32], check: impl FnOnce(&Image, &[(usize, Ins)]) -> T) -> T {
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut image = Image::new(bytes.as_ptr() as usize, bytes.len());
+        image.arm64 = true;
+        let code = locate::decode_arm64(&image, image.base, image.size).unwrap();
+        check(&image, &code)
+    }
+
+    fn callback_words() -> Vec<u32> {
+        // ASM: save Window, App, payload and vtable in x19..x22. Both callbacks load FnMut slot 32 and
+        // pass payload, vtable, phase, Window and App. Bubble checks a loop bound before the App flag.
+        vec![
+            0xaa00_03f3,
+            0xaa03_03f4,
+            0xaa01_03f5,
+            0xaa02_03f6,
+            0xf940_0128,
+            0xf940_1108,
+            0xaa15_03e1,
+            0xaa16_03e2,
+            0x5280_0023,
+            0xaa13_03e4,
+            0xaa14_03e5,
+            0xd63f_0100,
+            0x3941_428a,
+            0x3400_002a,
+            0xf940_0128,
+            0xf940_1108,
+            0xaa15_03e1,
+            0xaa16_03e2,
+            0x5280_0003,
+            0xaa13_03e4,
+            0xaa14_03e5,
+            0xd63f_0100,
+            0xeb1c_037f,
+            0x5400_0080,
+            0x3941_4288,
+            0xaa1c_03f8,
+            0x3700_0028,
+            0xd65f_03c0,
+        ]
+    }
+
+    #[test]
+    fn mouse_phases_follow_all_arguments_and_a_delayed_bubble_flag_test() {
+        with_arm_code(&callback_words(), |image, code| {
+            assert!(arm_callback_phases(image, code, 0x50));
+        });
+    }
+
+    #[test]
+    fn mouse_phases_refuse_a_callback_with_another_app() {
+        let mut words = callback_words();
+        words[20] = 0xaa13_03e5;
+        with_arm_code(&words, |image, code| assert!(!arm_callback_phases(image, code, 0x50)));
+    }
+
+    #[test]
+    fn mouse_phases_require_both_capture_and_bubble() {
+        let mut words = callback_words();
+        words[18] = 0x5280_0023;
+        with_arm_code(&words, |image, code| assert!(!arm_callback_phases(image, code, 0x50)));
+    }
+
+    #[test]
+    fn mouse_phases_refuse_a_different_propagation_field() {
+        with_arm_code(&callback_words(), |image, code| {
+            assert!(!arm_callback_phases(image, code, 0x51))
+        });
+    }
+
+    #[test]
+    fn mouse_phases_do_not_use_a_flag_reset_after_the_listener() {
+        let mut words = callback_words();
+        // ASM: strb wzr, [x20, #0x50].
+        words.insert(22, 0x3901_429f);
+        with_arm_code(&words, |image, code| assert!(!arm_callback_phases(image, code, 0x50)));
+    }
+
+    #[test]
+    fn mouse_phases_refuse_another_payload_argument() {
+        let mut words = callback_words();
+        words[16] = 0xaa16_03e1;
+        with_arm_code(&words, |image, code| assert!(!arm_callback_phases(image, code, 0x50)));
+    }
+
+    #[test]
+    fn mouse_phases_refuse_another_callback_slot() {
+        let mut words = callback_words();
+        words[15] = 0xf940_1508;
+        with_arm_code(&words, |image, code| assert!(!arm_callback_phases(image, code, 0x50)));
+    }
+
+    #[test]
+    fn mouse_phases_require_the_bubble_cancellation_test() {
+        let mut words = callback_words();
+        words[26] = 0xd503_201f;
+        with_arm_code(&words, |image, code| assert!(!arm_callback_phases(image, code, 0x50)));
+    }
+
+    #[test]
+    fn mouse_phases_do_not_reuse_a_flag_check_after_another_call() {
+        let mut words = callback_words();
+        words.insert(12, 0x9400_0000);
+        with_arm_code(&words, |image, code| assert!(!arm_callback_phases(image, code, 0x50)));
+    }
+
+    #[test]
+    fn mouse_call_sources_allow_payload_setup_between_window_and_app() {
+        // ASM: mov x0, x21; mov x1, x22; mov x3, x23.
+        with_arm_code(&[0xaa15_03e0, 0xaa16_03e1, 0xaa17_03e3], |image, _| {
+            let code = ops::code(image, image.base, image.base + image.size);
+            assert_eq!(argument_source(&code, Reg(0)), Some(Reg(21)));
+            assert_eq!(argument_source(&code, Reg(3)), Some(Reg(23)));
+        });
+    }
+
+    #[test]
+    fn mouse_call_sources_do_not_cross_a_previous_call() {
+        // ASM: mov x0, x21; bl +0; mov x3, x23.
+        with_arm_code(&[0xaa15_03e0, 0x9400_0000, 0xaa17_03e3], |image, _| {
+            let code = ops::code(image, image.base, image.base + image.size);
+            assert_eq!(argument_source(&code, Reg(0)), None);
+        });
+    }
+
+    #[test]
+    fn mouse_call_sources_refuse_a_clobbered_receiver() {
+        // ASM: mov x0, x21; mov x0, #0; mov x3, x23.
+        with_arm_code(&[0xaa15_03e0, 0xd280_0000, 0xaa17_03e3], |image, _| {
+            let code = ops::code(image, image.base, image.base + image.size);
+            assert_eq!(argument_source(&code, Reg(0)), None);
+        });
+    }
+}
+
+fn block_definition(code: &[Insn], register: Reg) -> Option<&Insn> {
+    code.iter()
+        .rev()
+        .take_while(|insn| {
+            !matches!(
+                insn.op,
+                Op::Call(_) | Op::Branch(_) | Op::Jump(_) | Op::Return | Op::Trap
+            )
+        })
+        .find(|insn| insn.writes & register.bit() != 0)
+}
+
+fn argument_source(code: &[Insn], argument: Reg) -> Option<Reg> {
+    match block_definition(code, argument)?.op {
+        Op::Move { src, .. } => Some(src),
+        _ => None,
+    }
+}
+
+fn arm_callback_phases(image: &Image, code: &[(usize, Ins)], propagate: usize) -> bool {
+    let Some((&(start, _), &(last, _))) = code.first().zip(code.last()) else {
+        return false;
+    };
+    let decoded = ops::code(image, start, last + 4);
+    let mut pending = None;
+    let mut phases = BTreeSet::new();
+    flow::walk::<()>(image, start, last + 4, |insn, state| {
+        if matches!(insn.op, Op::Call(_) | Op::Jump(_) | Op::Return | Op::Trap)
+            || matches!(insn.op, Op::Store { mem, size: 1, .. }
+                if state.address(mem, 0) == (Value::Offset { from: Holder::Argument(3), offset: propagate as i64 }))
+        {
+            pending = None;
+        }
+        if let Op::Call(Target::Register(target)) = insn.op
+            && let Ok(index) = decoded.binary_search_by_key(&insn.at, |insn| insn.at)
+            && block_definition(&decoded[..index], target).is_some_and(|load| {
+                matches!(load.op, Op::Load { size: 8, pair: None, mem: ops::Mem { offset: 32, mode: Addressing::Offset, base: Some(base)}, .. } if base == target)
+            })
+            && state.argument(1) == Value::Argument(1)
+            && state.argument(2) == Value::Argument(2)
+            && state.argument(4) == Value::Argument(0)
+            && state.argument(5) == Value::Argument(3)
+            && let Value::Constant(phase @ 0..=1) = state.argument(3)
+        {
+            pending = Some(phase);
+        }
+        if matches!(insn.op, Op::Branch(_))
+            && let Some(test) = state.test(insn)
+            && matches!(test.cond, Cond::Equal | Cond::NotEqual)
+            && test.lhs
+                == (Value::Loaded {
+                    from: Holder::Argument(3),
+                    offset: propagate as i64,
+                    size: 1,
+                })
+            && matches!(
+                (test.and, test.rhs),
+                (false, Value::Constant(0)) | (true, Value::Constant(1))
+            )
+            && let Some(phase) = pending.take()
+        {
+            phases.insert(phase);
+        }
+        ControlFlow::Continue(())
+    });
+    phases == [0, 1].into()
+}
 
 #[derive(Debug)]
 pub(super) struct Listeners {
@@ -411,13 +637,31 @@ fn arm_byte_store(ins: Ins) -> Option<(u8, u8, i64)> {
 }
 
 fn arm_control(image: &Image, code: &[(usize, Ins)]) -> Option<Control> {
-    let window = code.iter().take(24).find_map(|&(_, ins)| match ins {
+    let window = sole(code.iter().take(24).filter_map(|&(_, ins)| match ins {
         Ins::MovReg {
             rd: rd @ 19..=28,
             rm: 0,
-        } => Some(rd),
+        } => Some(usize::from(rd)),
         _ => None,
-    })?;
+    }))? as u8;
+    let decoded = ops::code(image, code.first()?.0, code.last()?.0 + 4);
+    let mut window_pages = BTreeSet::new();
+    flow::walk::<()>(image, code.first()?.0, code.last()?.0 + 4, |insn, state| {
+        if let Op::Index {
+            dst,
+            base: Some(base),
+            index,
+            shift: 0,
+            offset: 0,
+        } = insn.op
+            && state.value(base) == Value::Argument(0)
+            && let Value::Constant(offset) = state.value(index)
+            && let Ok(offset) = usize::try_from(offset)
+        {
+            window_pages.insert((insn.at, dst, offset));
+        }
+        ControlFlow::Continue(())
+    });
     let mut sites = code.windows(3).enumerate().filter_map(|(at, ops)| {
         let [(_, Ins::Mov { rd: one, imm: 1 }), (_, app_flag), (_, window_flag)] = *ops else {
             return None;
@@ -430,80 +674,42 @@ fn arm_control(image: &Image, code: &[(usize, Ins)]) -> Option<Control> {
             return None;
         }
         // Window's high offsets use a preserved page within Window.
-        let offset = code[..at].windows(2).find_map(|ops| match *ops {
+        let offset = sole(code[..at].windows(2).enumerate().filter_map(|(index, ops)| match *ops {
             [
                 (_, Ins::Mov { rd: offset, imm }),
                 (
                     _,
                     Ins::AddReg {
                         rd,
-                        rn: 0,
+                        rn: _,
                         rm,
                         sub: false,
                         flags: false,
                         extended: false,
                     },
                 ),
-            ] if rd == base && rm == offset => Some(imm),
+            ] if rd == base
+                && rm == offset
+                && window_pages.contains(&(code[index + 1].0, Reg(rd), usize::try_from(imm).ok()?)) =>
+            {
+                usize::try_from(imm).ok()
+            }
             _ => None,
-        })?;
+        }))?;
         let prevent_default = usize::try_from(i64::try_from(offset).ok()?.checked_add(prevent)?).ok()?;
         let propagate = usize::try_from(propagate).ok()?;
-        let dispatch = sole(code[at + 3..].windows(3).filter_map(|ops| {
-            let [
-                (_, Ins::MovReg { rd: 0, rm: receiver }),
-                (_, Ins::MovReg { rd: 3, rm: context }),
-                (_, Ins::Bl(entry)),
-            ] = *ops
-            else {
+        let dispatch = sole(decoded.iter().enumerate().filter_map(|(index, insn)| {
+            let Op::Call(Target::Direct(entry)) = insn.op else {
                 return None;
             };
-            if receiver != window || context != app {
+            if insn.at <= code[at + 2].0
+                || argument_source(&decoded[..index], Reg(0)) != Some(Reg(window))
+                || argument_source(&decoded[..index], Reg(3)) != Some(Reg(app))
+            {
                 return None;
             }
             let body = arm_body(image, entry)?;
-            let saved_app = body.iter().take(24).find_map(|&(_, ins)| match ins {
-                Ins::MovReg {
-                    rd: rd @ 19..=28,
-                    rm: 3,
-                } => Some(rd),
-                _ => None,
-            })?;
-            let has_phase = |phase| {
-                body.windows(10).any(|ops| {
-                    let [
-                        (
-                            _,
-                            Ins::Load {
-                                rt: call,
-                                rn,
-                                offset: 32,
-                                size: 8,
-                                mode: Addressing::Offset,
-                                simd: false,
-                            },
-                        ),
-                        _,
-                        _,
-                        (_, Ins::Mov { rd: 3, imm }),
-                        _,
-                        (_, Ins::MovReg { rd: 5, rm: app }),
-                        (_, Ins::Blr(target)),
-                        ..,
-                    ] = *ops
-                    else {
-                        return false;
-                    };
-                    rn == call
-                        && call == target
-                        && imm == phase
-                        && app == saved_app
-                        && ops[7..].iter().any(|&(_, ins)| {
-                            arm_read(ins, 1).is_some_and(|(_, base, at)| base == app && at == propagate as i64)
-                        })
-                })
-            };
-            (has_phase(1) && has_phase(0)).then_some(entry)
+            arm_callback_phases(image, &body, propagate).then_some(entry)
         }))?;
         Some(Control {
             dispatch,

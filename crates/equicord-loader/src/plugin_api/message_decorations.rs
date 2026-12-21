@@ -254,8 +254,12 @@ pub fn locate_row_fields(image: &Image, row_render: usize) -> Result<RowFields, 
     let (from, to) = image
         .function_bounds(row_render)
         .ok_or("MessageRow::render bounds missing")?;
+    row_fields_between(image, from, to)
+}
+
+fn row_fields_between(image: &Image, from: usize, to: usize) -> Result<RowFields, String> {
     let mut steps = Vec::new();
-    flow::walk::<()>(image, from, to, |insn, state| {
+    flow::walk_with_output::<()>(image, from, to, |insn, state| {
         let load = match insn.op {
             Op::Load {
                 dst,
@@ -263,7 +267,7 @@ pub fn locate_row_fields(image: &Image, row_render: usize) -> Result<RowFields, 
                 mem: mem @ Mem { base: Some(base), .. },
                 size: 8,
             } if dst.0 < Reg::SP.0 && base != Reg::SP && !matches!(state.value(base), flow::Value::Stack(_)) => {
-                Some((dst, base, mem.accessed(), pair.is_some()))
+                Some((dst, base, mem.accessed(), pair.is_some(), state.value(base)))
             }
             _ => None,
         };
@@ -276,7 +280,7 @@ pub fn locate_row_fields(image: &Image, row_render: usize) -> Result<RowFields, 
                         offset,
                         ..
                     }),
-            } => Some((lhs, base, offset)),
+            } => Some((lhs, base, offset, state.value(base), state.value(lhs))),
             _ => None,
         };
         steps.push((load, compare));
@@ -284,24 +288,38 @@ pub fn locate_row_fields(image: &Image, row_render: usize) -> Result<RowFields, 
     });
     let mut found = BTreeSet::new();
     for (i, &(load, _)) in steps.iter().enumerate() {
-        let Some((arc, _, message, false)) = load else {
+        let Some((arc, _, message, false, flow::Value::Argument(0))) = load else {
             continue;
         };
         if !(0x400..0x1000).contains(&message) {
             continue;
         }
         for &(next, _) in steps.iter().skip(i + 1).take(4) {
-            let Some((id_reg, base, id, pair)) = next else {
+            let Some((id_reg, base, id, pair, source)) = next else {
                 continue;
             };
-            if base != arc || !(0x100..0x400).contains(&id) {
+            let message_arc = flow::Value::Loaded {
+                from: flow::Holder::Argument(0),
+                offset: message,
+                size: 8,
+            };
+            if base != arc || source != message_arc || !(0x100..0x400).contains(&id) {
                 continue;
             }
-            let compares = steps
-                .iter()
-                .skip(i + 1)
-                .take(6)
-                .any(|&(_, compare)| compare == Some((id_reg, arc, id + 8)));
+            let compares = steps.iter().skip(i + 1).take(6).any(|&(_, compare)| {
+                compare
+                    == Some((
+                        id_reg,
+                        arc,
+                        id + 8,
+                        message_arc,
+                        flow::Value::Loaded {
+                            from: flow::Holder::Register(arc),
+                            offset: id,
+                            size: 8,
+                        },
+                    ))
+            });
             if pair || compares {
                 found.insert((message as usize, id as usize));
             }
@@ -2273,6 +2291,66 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use super::*;
     use crate::utils::pins::{Address, Offset, Pins, Size};
+
+    fn row_fixture(words: &[u32]) -> Result<RowFields, String> {
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut image = Image::new(bytes.as_ptr() as usize, bytes.len());
+        image.arm64 = true;
+        row_fields_between(&image, image.base, image.base + image.size)
+    }
+
+    #[test]
+    fn message_fields_follow_the_receiver_after_the_hidden_output_on_both_x86_abis() {
+        for (header, receiver) in [(b"MZ".as_slice(), 0x82), (b"\x7fELF".as_slice(), 0x86)] {
+            let mut bytes = header.to_vec();
+            let offset = bytes.len();
+            // ASM: mov rax, [rdx/rsi+0x600]; mov rcx, [rax+0x180]; cmp rcx, [rax+0x188]; ret.
+            bytes.extend([
+                0x48, 0x8b, receiver, 0x00, 0x06, 0x00, 0x00, 0x48, 0x8b, 0x88, 0x80, 0x01, 0x00, 0x00, 0x48, 0x3b,
+                0x88, 0x88, 0x01, 0x00, 0x00, 0xc3,
+            ]);
+            let image = Image::new(bytes.as_ptr() as usize, bytes.len());
+            assert_eq!(
+                row_fields_between(&image, image.base + offset, image.base + image.size),
+                Ok(RowFields {
+                    message: 0x600,
+                    id: 0x180
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn message_fields_ignore_paired_loads_from_other_arguments() {
+        // ASM: ldr x8, [x0, #0x600]; ldp x9, x10, [x8, #0x180];
+        // ldr x8, [x1, #0x700]; ldp x9, x10, [x8, #0x100]; ret.
+        assert_eq!(
+            row_fixture(&[0xf943_0008, 0xa958_2909, 0xf943_8028, 0xa950_2909, 0xd65f_03c0]),
+            Ok(RowFields {
+                message: 0x600,
+                id: 0x180
+            }),
+        );
+    }
+
+    #[test]
+    fn message_fields_refuse_two_row_owned_paired_loads() {
+        // ASM: ldr x8, [x0, #0x600]; ldp x9, x10, [x8, #0x180];
+        // ldr x8, [x0, #0x700]; ldp x9, x10, [x8, #0x100]; ret.
+        assert_eq!(
+            row_fixture(&[0xf943_0008, 0xa958_2909, 0xf943_8008, 0xa950_2909, 0xd65f_03c0]),
+            Err("message fields in MessageRow::render not unique (2 matches)".into()),
+        );
+    }
+
+    #[test]
+    fn message_fields_refuse_a_replaced_arc_base() {
+        // ASM: ldr x8, [x0, #0x600]; mov x8, x1; ldp x9, x10, [x8, #0x180]; ret.
+        assert_eq!(
+            row_fixture(&[0xf943_0008, 0xaa01_03e8, 0xa958_2909, 0xd65f_03c0]),
+            Err("message fields in MessageRow::render not unique (0 matches)".into()),
+        );
+    }
 
     #[test]
     fn popover_glide_eases_out_and_stops_at_both_ends() {

@@ -7,6 +7,53 @@ use crate::api::settings_model;
 use crate::utils::flow;
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image, Slots};
+use crate::utils::ops::{Op, Reg, Target};
+
+fn writes_empty_folders(image: &Image, bounds: (usize, usize), desc: usize, setters: &BTreeSet<usize>) -> bool {
+    use std::ops::ControlFlow;
+
+    use crate::utils::flow::Value;
+
+    flow::walk(image, bounds.0, bounds.1, |insn, state| {
+        if let Op::Call(Target::Direct(callee)) = insn.op
+            && setters.contains(&callee)
+            && state.argument(1) == Value::Argument(0)
+            && let Value::Stack(descriptor) = state.argument(0)
+            && let Value::Stack(value) = state.argument(2)
+            && let Value::Stack(frame) = state.value(Reg::SP)
+            && [descriptor, value].into_iter().all(|at| at >= frame && at <= -24)
+            && state.pointee(Value::Stack(descriptor)) == Value::Static(desc)
+            && state.pointee(Value::Stack(descriptor + 16)) == Value::Static(desc + 16)
+            && [0, 8, 0].into_iter().enumerate().all(|(index, expected)| {
+                state.pointee(Value::Stack(value + 8 * index as i64)) == Value::Constant(expected)
+            })
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .is_some()
+}
+
+fn unique_empty_writer(
+    image: &Image,
+    candidates: impl IntoIterator<Item = (usize, usize)>,
+    desc: usize,
+    setters: &BTreeSet<usize>,
+) -> Result<usize, String> {
+    let hits: BTreeSet<_> = candidates
+        .into_iter()
+        .filter(|&bounds| writes_empty_folders(image, bounds, desc, setters))
+        .map(|(start, _)| start)
+        .collect();
+    let [only] = hits.iter().copied().collect::<Vec<_>>()[..] else {
+        return Err(format!(
+            "collapse_all_guild_folders empty writer not unique ({} matches)",
+            hits.len()
+        ));
+    };
+    Ok(only)
+}
 
 static TOGGLE_FOLDER_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static SET_FOLDER_EXP_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -19,11 +66,7 @@ pub struct BetterFoldersTargets {
     pub set_guild_folder_expanded: usize,
 }
 
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn hookable(image: &Image, targets: &BetterFoldersTargets) -> Result<(), String> {
-    if image.arm64 {
-        return Ok(());
-    }
     crate::utils::arguments::forwards(image, targets.toggle_guild_folder, 3)
         .and(crate::utils::arguments::forwards(
             image,
@@ -296,11 +339,21 @@ pub fn locate_better_folders(image: &Image) -> Result<BetterFoldersTargets, Stri
                 && external_callees_of(image, f).iter().all(|c| written.contains(c))
         })
         .collect();
-    let [collapse_all] = not_called_by_toggle[..] else {
-        return Err(format!(
-            "collapse_all_guild_folders not unique ({} matches)",
-            not_called_by_toggle.len()
-        ));
+    let collapse_all = if image.arm64 {
+        unique_empty_writer(
+            image,
+            not_called_by_toggle.iter().filter_map(|&f| image.function_bounds(f)),
+            desc,
+            &written,
+        )?
+    } else {
+        let [only] = not_called_by_toggle[..] else {
+            return Err(format!(
+                "collapse_all_guild_folders not unique ({} matches)",
+                not_called_by_toggle.len()
+            ));
+        };
+        only
     };
 
     Ok(BetterFoldersTargets {
@@ -343,7 +396,10 @@ extern "C" fn set_guild_folder_expanded_detour(client: *mut c_void, folder_id: u
 
 #[cfg(target_arch = "aarch64")]
 pub fn install(image: &Image) -> String {
-    match locate_better_folders(image) {
+    match locate_better_folders(image).and_then(|targets| {
+        hookable(image, &targets)?;
+        Ok(targets)
+    }) {
         Ok(targets) => {
             COLLAPSE_ALL_FOLDERS_FN.store(targets.collapse_all_guild_folders, Ordering::Release);
             let ha = unsafe {
@@ -418,6 +474,124 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use super::*;
 
+    fn folder_writer(words: &[u32]) -> (Vec<u8>, Image, (usize, usize), usize, BTreeSet<usize>) {
+        let code = 0x40;
+        let mut memory = vec![0; code + (4 * words.len() + 4).max(0x98)];
+        for (index, word) in words.iter().enumerate() {
+            memory[code + 4 * index..code + 4 * index + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let mut image = Image::new(memory.as_ptr() as usize, memory.len());
+        image.arm64 = true;
+        let start = image.base + code;
+        let end = start + 4 * words.len();
+        memory[code + 4 * words.len()..code + 4 * words.len() + 4].copy_from_slice(&0xd420_0000u32.to_le_bytes());
+        (memory, image, (start, end), start + 0x80, BTreeSet::from([end]))
+    }
+
+    fn empty_writer() -> Vec<u32> {
+        // ASM: sub sp, sp, #64; mov x19, x0; mov x8, #8; stp xzr, x8, [sp, #8];
+        // str xzr, [sp, #24]; adr x8, descriptor; ldr q0, [x8]; str q0, [sp, #32];
+        // ldr x8, [x8, #16]; str x8, [sp, #48]; add x0, sp, #32; mov x1, x19;
+        // add x2, sp, #8; bl setter; ret.
+        vec![
+            0xd101_03ff,
+            0xaa00_03f3,
+            0xd280_0108,
+            0xa900_a3ff,
+            0xf900_0fff,
+            0x1000_0368,
+            0x3dc0_0100,
+            0x3d80_0be0,
+            0xf940_0908,
+            0xf900_1be8,
+            0x9100_83e0,
+            0xaa13_03e1,
+            0x9100_23e2,
+            0x9400_0002,
+            0xd65f_03c0,
+        ]
+    }
+
+    #[test]
+    fn clear_all_passes_an_empty_vector_and_the_exact_descriptor_with_its_client() {
+        let (_memory, image, bounds, desc, setters) = folder_writer(&empty_writer());
+        assert!(writes_empty_folders(&image, bounds, desc, &setters));
+    }
+
+    #[test]
+    fn a_nonempty_preference_write_is_not_clear_all() {
+        let mut words = empty_writer();
+        // ASM: str x8, [sp, #24], a nonzero length.
+        words[4] = 0xf900_0fe8;
+        let (_memory, image, bounds, desc, setters) = folder_writer(&words);
+        assert!(!writes_empty_folders(&image, bounds, desc, &setters));
+    }
+
+    #[test]
+    fn a_partial_preference_descriptor_is_refused() {
+        let mut words = empty_writer();
+        // ASM: nop, omitting the descriptor's final word.
+        words[9] = 0xd503_201f;
+        let (_memory, image, bounds, desc, setters) = folder_writer(&words);
+        assert!(!writes_empty_folders(&image, bounds, desc, &setters));
+    }
+
+    #[test]
+    fn an_empty_write_to_another_descriptor_is_not_clear_all() {
+        let (_memory, image, bounds, desc, setters) = folder_writer(&empty_writer());
+        assert!(!writes_empty_folders(&image, bounds, desc + 8, &setters));
+    }
+
+    #[test]
+    fn an_empty_write_without_the_original_client_is_not_clear_all() {
+        let mut words = empty_writer();
+        // ASM: mov x1, x20.
+        words[11] = 0xaa14_03e1;
+        let (_memory, image, bounds, desc, setters) = folder_writer(&words);
+        assert!(!writes_empty_folders(&image, bounds, desc, &setters));
+    }
+
+    #[test]
+    fn an_empty_value_passed_to_another_callee_is_not_clear_all() {
+        let (_memory, image, bounds, desc, _setters) = folder_writer(&empty_writer());
+        assert!(!writes_empty_folders(
+            &image,
+            bounds,
+            desc,
+            &BTreeSet::from([bounds.1 + 4])
+        ));
+    }
+
+    #[test]
+    fn two_verified_clear_all_writers_are_refused_as_ambiguous() {
+        let mut memory = vec![0; 0x200];
+        for start in [0x40, 0xc0] {
+            let mut words = empty_writer();
+            // ASM: adr x8, descriptor at 0x140; bl setter at 0x160.
+            words[5] = 0x1000_0008 | ((0x140 - start - 20) << 3) as u32;
+            words[13] = 0x9400_0000 | ((0x160 - start - 52) / 4) as u32;
+            for (index, word) in words.iter().enumerate() {
+                let at = start + 4 * index;
+                memory[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        memory[0x160..0x164].copy_from_slice(&0xd420_0000u32.to_le_bytes());
+        let mut image = Image::new(memory.as_ptr() as usize, memory.len());
+        image.arm64 = true;
+        let candidates = [
+            (image.base + 0x40, image.base + 0x7c),
+            (image.base + 0xc0, image.base + 0xfc),
+        ];
+        let setters = BTreeSet::from([image.base + 0x160]);
+        for bounds in candidates {
+            assert!(writes_empty_folders(&image, bounds, image.base + 0x140, &setters));
+        }
+        assert_eq!(
+            unique_empty_writer(&image, candidates, image.base + 0x140, &setters),
+            Err("collapse_all_guild_folders empty writer not unique (2 matches)".to_owned())
+        );
+    }
+
     #[test]
     fn locates_the_x86_sites() {
         use crate::utils::pins::{Address, Pins};
@@ -452,6 +626,7 @@ mod tests {
         let at = |address: usize| Address(address - image.base);
         let mut pins = Pins::open(&image, "better_folders");
         let folders = locate_better_folders(&image).expect("BetterFolders");
+        hookable(&image, &folders).expect("BetterFolders argument forwarding");
         assert!(folders.toggle_guild_folder > image.base);
         assert!(folders.collapse_all_guild_folders > image.base);
         assert!(folders.set_guild_folder_expanded > image.base);

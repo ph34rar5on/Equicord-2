@@ -3,6 +3,8 @@ use std::ops::ControlFlow;
 use crate::utils::flow::{self, Value};
 use crate::utils::image::Image;
 
+const EVALUATOR: &[u8] = b"declarative notification settings save failed no open network capture session";
+
 // No file I/O, so it is safe to call from the entry point under the loader lock.
 pub fn open(image: &Image) -> String {
     const GRANTED: &[u8] = &[0xB0, 0x02, 0xC3]; // mov al,2; ret
@@ -21,16 +23,21 @@ pub fn open(image: &Image) -> String {
 }
 
 fn verdict(image: &Image) -> Result<usize, String> {
-    let Some(&text) = image
-        .find(b"declarative notification settings save failed no open network capture session")
-        .first()
-    else {
-        return Err("push access: notif string not found".to_owned());
+    let texts = image.find(EVALUATOR);
+    let [text] = texts[..] else {
+        return Err(format!(
+            "push access: evaluator anchor not unique ({} matches)",
+            texts.len()
+        ));
     };
     // The evaluator loads the text through a header in front of it.
     let mut evals: Vec<usize> = [0, 8, 16, 24]
         .into_iter()
-        .flat_map(|back| image.lea_refs(text - back))
+        .filter_map(|back| {
+            text.checked_sub(back)
+                .filter(|&header| image.read(header, back).is_some())
+        })
+        .flat_map(|header| image.lea_refs(header))
         .filter_map(|lea| image.function_bounds(lea).map(|(start, _)| start))
         .collect();
     evals.sort_unstable();
@@ -62,6 +69,26 @@ fn verdict(image: &Image) -> Result<usize, String> {
 mod tests {
     use crate::utils::image::testing::load;
     use crate::utils::pins::Pins;
+
+    #[test]
+    fn a_notification_save_error_alone_is_not_an_access_evaluator() {
+        let memory = b"declarative notification settings save failed\0no open network capture session";
+        let image = crate::utils::image::Image::new(memory.as_ptr() as usize, memory.len());
+        assert_eq!(
+            super::verdict(&image),
+            Err("push access: evaluator anchor not unique (0 matches)".to_owned())
+        );
+    }
+
+    #[test]
+    fn duplicate_evaluator_literals_are_refused_before_following_references() {
+        let memory = [super::EVALUATOR, b"\0", super::EVALUATOR].concat();
+        let image = crate::utils::image::Image::new(memory.as_ptr() as usize, memory.len());
+        assert_eq!(
+            super::verdict(&image),
+            Err("push access: evaluator anchor not unique (2 matches)".to_owned())
+        );
+    }
 
     #[test]
     fn locates_the_verdict_fn() {

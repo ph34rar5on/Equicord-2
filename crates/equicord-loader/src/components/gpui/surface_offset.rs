@@ -1,10 +1,13 @@
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use super::{locate, surface_resolver::x64_function};
 use crate::utils::arm64::{Addressing, Ins};
+use crate::utils::flow::{self, Value};
 use crate::utils::image::Image;
+use crate::utils::ops::{self, Op, Reg};
 
 const SLOT: usize = size_of::<usize>();
 const POINT: usize = size_of::<[f32; 2]>();
@@ -13,6 +16,76 @@ pub(super) struct OffsetStack {
     field: usize,
     grow: usize,
     bounds: Option<BoundsQuery>,
+}
+
+fn arm_scaled_layout_bounds(image: &Image, code: &[(usize, Ins)]) -> Option<usize> {
+    let mut window_reads = BTreeSet::new();
+    flow::walk_with_output::<()>(image, code.first()?.0, code.last()?.0 + 4, |insn, state| {
+        if let Op::Load { mem, .. } = insn.op
+            && mem.base.is_some_and(|base| state.value(base) == Value::Argument(0))
+        {
+            window_reads.insert(insn.at);
+        }
+        ControlFlow::Continue(())
+    });
+    sole(code.windows(5).filter_map(|ops| {
+        let [
+            (length_at, len),
+            (
+                _,
+                Ins::Cbz {
+                    rt: tested,
+                    nonzero: false,
+                    target,
+                },
+            ),
+            (_, ptr),
+            (index, _),
+            (
+                load,
+                Ins::Load {
+                    rn,
+                    offset: -8,
+                    size: 8,
+                    mode: Addressing::Offset,
+                    simd: true,
+                    ..
+                },
+            ),
+        ] = *ops
+        else {
+            return None;
+        };
+        let (count, owner, length) = arm_read(len)?;
+        let (data, from, field) = arm_read(ptr)?;
+        let decoded = ops::code(image, index, index + 4);
+        let [
+            ops::Insn {
+                op:
+                    Op::Index {
+                        dst,
+                        base: Some(base),
+                        index,
+                        shift: 3,
+                        offset: 0,
+                    },
+                ..
+            },
+        ] = decoded[..]
+        else {
+            return None;
+        };
+        (window_reads.contains(&length_at)
+            && from == owner
+            && count == tested
+            && field.checked_add(SLOT) == Some(length)
+            && base == Reg(data)
+            && index == Reg(count)
+            && dst == Reg(rn)
+            && target > load
+            && target <= code.last()?.0)
+            .then(|| field.checked_sub(SLOT))?
+    }))
 }
 
 impl OffsetStack {
@@ -527,10 +600,24 @@ fn x64_sizes(code: &[Instruction], out: Register) -> bool {
 }
 
 fn arm_bounds(image: &Image, code: &[(usize, Ins)]) -> Option<(usize, Option<BoundsQuery>)> {
-    let mut calls = code.iter().take(96).enumerate().filter_map(|(at, &(_, ins))| {
+    let mut window_calls = BTreeSet::new();
+    flow::walk_with_output::<()>(image, code.first()?.0, code.last()?.0 + 4, |insn, state| {
+        if matches!(insn.op, Op::Call(_)) && state.argument(0) == Value::Argument(1) {
+            window_calls.insert(insn.at);
+        }
+        ControlFlow::Continue(())
+    });
+    let mut calls = code.iter().enumerate().filter_map(|(at, &(site, ins))| {
         let Ins::Bl(entry) = ins else { return None };
+        if !window_calls.contains(&site) {
+            return None;
+        }
         let body = arm_body(image, entry)?;
-        let field = arm_layout_bounds(&body)?;
+        let field = sole(
+            arm_layout_bounds(&body)
+                .into_iter()
+                .chain(arm_scaled_layout_bounds(image, &body)),
+        )?;
         Some((at, entry, field, body))
     });
     let (at, entry, field, body) = calls.next()?;
@@ -556,9 +643,9 @@ fn arm_layout_id(code: &[(usize, Ins)]) -> Option<usize> {
             (_, Ins::Store { rt: 31, rn: 0, offset: 0, size: 1, mode: Addressing::Offset, simd: false }),
             (_, Ins::Load { rt, rn: 31, offset: 0, size: 1, mode: Addressing::Offset, simd: false }),
             (_, Ins::Add { rd, rn, imm: -1, flags: false }),
-            (_, Ins::Add { rd: 31, rn: tested, imm: -1, flags: true }),
-            (_, Ins::BCond { cond: 8, .. })
-        ] if rt == rn && rd == tested)
+            (_, Ins::Add { rd: 31, rn: tested, imm, flags: true }),
+            (_, Ins::BCond { cond, .. })
+        ] if rt == rn && rd == tested && matches!((imm, cond), (-1, 8) | (-2, 2)))
     })?;
     let key = code.iter().rev().take(4).find_map(|&(_, ins)| match ins {
         Ins::MovReg { rd: 1, rm } => Some(rm),
@@ -828,6 +915,159 @@ fn arm_grow(image: &Image, code: &[(usize, Ins)], field: usize) -> Option<usize>
             && saved == (field + 2 * SLOT) as i64)
             .then(|| locate::unwrap_arm64_call(image, call, grow))?
     }))
+}
+
+#[test]
+fn surface_offsets_locate_the_native_stack_and_percentage_bounds() {
+    let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
+        return;
+    };
+    let basics = locate::basics(&image).unwrap();
+    let resolver = super::surface_resolver::locate(&image, &basics).unwrap();
+    let element_id = super::surface_resolver::element_id(&image, basics.into_any).unwrap();
+    let ancestry =
+        super::surface_resolver::ancestry(&image, basics.into_any, element_id, resolver.div_interactivity).unwrap();
+    let stack = OffsetStack::resolve(&image, ancestry.prepaint).unwrap();
+    assert!(stack.has_percentage_bounds());
+    assert_ne!(stack.grow, 0);
+    let bounds = stack.bounds.unwrap();
+    println!(
+        "verified offset vector +{:#x}, grow {:#x}, bounds {:#x}, layout ID +{:#x}",
+        stack.field,
+        stack.grow - image.base,
+        bounds.entry - image.base,
+        bounds.layout_id,
+    );
+}
+
+#[test]
+fn surface_bounds_accept_only_equivalent_drawable_phase_guards() {
+    for (imm, cond, expected) in [(-1, 8, Some(8)), (-2, 2, Some(8)), (-1, 2, None)] {
+        let code = [
+            Ins::LoadPair {
+                rt: 0,
+                rt2: 1,
+                rn: 0,
+                offset: 0,
+                size: 16,
+                mode: Addressing::Offset,
+                simd: true,
+            },
+            Ins::StorePair {
+                rt: 0,
+                rt2: 1,
+                rn: 31,
+                offset: 0,
+                size: 16,
+                mode: Addressing::Offset,
+                simd: true,
+            },
+            Ins::Store {
+                rt: 31,
+                rn: 0,
+                offset: 0,
+                size: 1,
+                mode: Addressing::Offset,
+                simd: false,
+            },
+            Ins::Load {
+                rt: 8,
+                rn: 31,
+                offset: 0,
+                size: 1,
+                mode: Addressing::Offset,
+                simd: false,
+            },
+            Ins::Add {
+                rd: 8,
+                rn: 8,
+                imm: -1,
+                flags: false,
+            },
+            Ins::Add {
+                rd: 31,
+                rn: 8,
+                imm,
+                flags: true,
+            },
+            Ins::BCond { cond, target: 48 },
+            Ins::Load {
+                rt: 23,
+                rn: 31,
+                offset: 8,
+                size: 8,
+                mode: Addressing::Offset,
+                simd: false,
+            },
+            Ins::MovReg { rd: 1, rm: 23 },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ins)| (i * 4, ins))
+        .collect::<Vec<_>>();
+        assert_eq!(arm_layout_id(&code), expected);
+    }
+}
+
+#[test]
+fn surface_bounds_recognize_a_guarded_scaled_vector_tail() {
+    assert_eq!(scaled_vector_fixture(&scaled_vector_words()), Some(0x100));
+}
+
+#[cfg(test)]
+fn scaled_vector_words() -> [u32; 7] {
+    // ASM: mov x20, x0; ldr x8, [x20, #0x110]; cbz x8, done;
+    // ldr x9, [x20, #0x108]; add x8, x9, x8, lsl #3; ldur d3, [x8, #-8]; ret.
+    [
+        0xaa00_03f4,
+        0xf940_8a88,
+        0xb400_0088,
+        0xf940_8689,
+        0x8b08_0d28,
+        0xfc5f_8103,
+        0xd65f_03c0,
+    ]
+}
+
+#[cfg(test)]
+fn scaled_vector_fixture(words: &[u32]) -> Option<usize> {
+    let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let mut image = Image::new(bytes.as_ptr() as usize, bytes.len());
+    image.arm64 = true;
+    let code = locate::decode_arm64(&image, image.base, image.size).unwrap();
+    arm_scaled_layout_bounds(&image, &code)
+}
+
+#[test]
+fn surface_bounds_refuse_a_vector_with_the_wrong_stride() {
+    let mut words = scaled_vector_words();
+    words[4] = 0x8b08_0128;
+    assert_eq!(scaled_vector_fixture(&words), None);
+}
+
+#[test]
+fn surface_bounds_refuse_a_guard_for_another_count() {
+    let mut words = scaled_vector_words();
+    words[2] = 0xb400_008a;
+    assert_eq!(scaled_vector_fixture(&words), None);
+}
+
+#[test]
+fn surface_bounds_refuse_a_vector_from_another_argument() {
+    let mut words = scaled_vector_words();
+    words[0] = 0xaa01_03f4;
+    assert_eq!(scaled_vector_fixture(&words), None);
+}
+
+#[test]
+fn surface_bounds_refuse_two_different_vector_fields() {
+    let mut words = scaled_vector_words().to_vec();
+    words[6] = 0xd503_201f;
+    let mut second = scaled_vector_words();
+    second[1] = 0xf940_9a88;
+    second[3] = 0xf940_9689;
+    words.extend(second);
+    assert_eq!(scaled_vector_fixture(&words), None);
 }
 
 #[test]

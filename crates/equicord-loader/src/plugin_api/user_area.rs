@@ -79,7 +79,6 @@ static EXTERNAL_MUSIC_STATE: Mutex<Option<MusicPlayerState>> = Mutex::new(None);
 static LYRICS_STATE: Mutex<Option<MusicLyricsState>> = Mutex::new(None);
 thread_local! {
     static BARE_BUTTON: Cell<bool> = const { Cell::new(false) };
-    #[cfg(target_arch = "x86_64")]
     static IN_HOST_DETOUR: Cell<bool> = const { Cell::new(false) };
 }
 #[cfg(target_os = "macos")]
@@ -117,6 +116,47 @@ fn ensure_music_icons() {
         crate::components::artwork::add(ICON_NEXT, SVG_NEXT);
         crate::components::artwork::add(ICON_REPEAT, SVG_REPEAT);
     });
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C-unwind" fn host_call_arm64(host: *mut Div, child: usize, out: *mut Div) -> crate::utils::arm64::Pair {
+    let original = USER_AREA_TRAMP.load(Ordering::Acquire);
+    if IN_HOST_DETOUR.replace(true) {
+        // SAFETY: the call-site target takes two arguments and an x8 Div output, verified before redirection.
+        return unsafe {
+            crate::utils::arm64::call_sret(original, out.cast(), [host as usize, child, 0, 0, 0, 0, 0, 0])
+        };
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IN_HOST_DETOUR.set(false);
+        }
+    }
+    let _guard = Guard;
+    // SAFETY: the verified host call owns an initialized Div until the native append consumes it.
+    let panel = std::panic::catch_unwind(|| unsafe { gpui::surface_layers::pending_user_panel(host) })
+        .ok()
+        .flatten();
+    // SAFETY: the locator proved x0 is the moved host, x1 is its child and x8 is a distinct Div output.
+    let result =
+        unsafe { crate::utils::arm64::call_sret(original, out.cast(), [host as usize, child, 0, 0, 0, 0, 0, 0]) };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(panel) = panel {
+            // SAFETY: the native append initialized the output Div.
+            unsafe { panel.defer(out) };
+        }
+        if !gpui::is_ready() {
+            return;
+        }
+        let g = Gpui;
+        if let Some(row) = user_area_row(&g).filter(|_| INLINE.get().is_none()) {
+            // SAFETY: the output owns the initialized Div, moved through the native child builder.
+            unsafe { out.write_unaligned(g.child(out.read_unaligned(), row)) };
+        }
+        attach_overlays(out);
+    }));
+    result
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -349,7 +389,7 @@ pub fn locate_user_area_controls(image: &Image) -> Result<(usize, usize), String
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Site {
     Controls(usize),
-    LastChild(usize, usize),
+    LastChild(usize, usize, Option<usize>),
 }
 
 enum HookRefusal {
@@ -359,15 +399,16 @@ enum HookRefusal {
 
 fn hook_target(image: &Image, site: Site) -> Result<usize, HookRefusal> {
     let (target, count) = match site {
-        Site::LastChild(target, _) if image.arm64 => {
+        Site::LastChild(target, _, None) if image.arm64 => {
             return Err(HookRefusal::NoArm64Entry(format!(
                 "no arm64 entry for the host's last child at {target:#x}"
             )));
         }
         Site::Controls(target) => (target, CONTROLS_ARGUMENTS),
-        Site::LastChild(target, _) => (target, HOST_ARGUMENTS),
+        Site::LastChild(target, _, Some(_)) if image.arm64 => (target, 2),
+        Site::LastChild(target, _, _) => (target, HOST_ARGUMENTS),
     };
-    if !image.arm64 {
+    if !image.arm64 || matches!(site, Site::LastChild(_, _, Some(_))) {
         crate::utils::arguments::forwards(image, target, count)
             .map_err(|refusal| HookRefusal::Arguments(refusal.describe("hook target")))?;
     }
@@ -390,7 +431,11 @@ fn locate(image: &Image) -> Result<Site, String> {
     let (render, end) = image
         .function_bounds(site)
         .ok_or_else(|| format!("no function around the user-panels-host reference at {site:#x}"))?;
-    gpui::surface_layers::user_panel_child(image, site, end).map(|target| Site::LastChild(target, render))
+    if image.arm64 {
+        return gpui::surface_layers::user_panel_call(image, site, end)
+            .map(|(call, target)| Site::LastChild(target, render, Some(call)));
+    }
+    gpui::surface_layers::user_panel_child(image, site, end).map(|target| Site::LastChild(target, render, None))
 }
 
 // Without the host Div the overlays go on UserPanels' own element, which its render finishes with the last
@@ -1959,7 +2004,6 @@ extern "C-unwind" fn panels_child_detour(out: *mut Div, host: *mut Div, child: u
     out
 }
 
-#[cfg(target_arch = "x86_64")]
 fn attach_overlays(out: *mut Div) {
     let Some((track, show_player, show_lyrics)) = pending_overlays(core::ptr::null_mut()) else {
         return;
@@ -2002,6 +2046,7 @@ fn render_window(image: &Image, render: usize) -> Result<usize, crate::utils::ar
 #[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
     fn eq_user_area_entry();
+    fn eq_user_area_host_entry();
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2021,8 +2066,27 @@ core::arch::global_asm!(
     "    ldr x19, [sp, #16]",
     "    ldp x29, x30, [sp], #32",
     "    ret",
+    ".globl _eq_user_area_host_entry",
+    ".p2align 2",
+    "_eq_user_area_host_entry:",
+    "    .cfi_startproc",
+    "    stp x29, x30, [sp, #-16]!",
+    "    .cfi_def_cfa_offset 16",
+    "    .cfi_offset x29, -16",
+    "    .cfi_offset x30, -8",
+    "    mov x29, sp",
+    "    .cfi_def_cfa_register x29",
+    "    mov x2, x8",
+    "    bl {host}",
+    "    ldp x29, x30, [sp], #16",
+    "    .cfi_def_cfa sp, 0",
+    "    .cfi_restore x30",
+    "    .cfi_restore x29",
+    "    ret",
+    "    .cfi_endproc",
     tramp = sym USER_AREA_TRAMP,
     post = sym eq_user_area_post,
+    host = sym host_call_arm64,
 );
 
 pub fn install(image: &Image) -> String {
@@ -2030,6 +2094,10 @@ pub fn install(image: &Image) -> String {
     let site = match locate(image) {
         Ok(site) => site,
         Err(err) => return format!("user_area: {err}"),
+    };
+    let target = match hook_target(image, site) {
+        Ok(target) => target,
+        Err(HookRefusal::NoArm64Entry(err) | HookRefusal::Arguments(err)) => return format!("user_area: {err}"),
     };
     let inline = match site {
         Site::Controls(_) => String::new(),
@@ -2053,13 +2121,11 @@ pub fn install(image: &Image) -> String {
             Err(err) => format!(", {err}"),
         },
     };
-    let target = match hook_target(image, site) {
-        Ok(target) => target,
-        Err(HookRefusal::NoArm64Entry(err)) => return format!("user_area: {err}{inline}"),
-        Err(HookRefusal::Arguments(err)) => return format!("user_area: {err}"),
-    };
     #[cfg(target_arch = "aarch64")]
-    let detour = eq_user_area_entry as *const () as usize;
+    let detour = match site {
+        Site::Controls(_) => eq_user_area_entry as *const () as usize,
+        Site::LastChild(..) => eq_user_area_host_entry as *const () as usize,
+    };
     #[cfg(target_arch = "x86_64")]
     let detour = match site {
         Site::Controls(_) => controls_detour as *const () as usize,
@@ -2071,7 +2137,7 @@ pub fn install(image: &Image) -> String {
         crate::log(&format!("surface classes: account panel stacking unavailable, {error}"));
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
-    if let Site::LastChild(_, render) = site {
+    if let Site::LastChild(_, render, _) = site {
         match gpui::surface_layers::install_host_layer(image, render) {
             Ok(()) => crate::log("surface classes: native account host foreground layer installed"),
             Err(error) => crate::log(&format!(
@@ -2082,15 +2148,23 @@ pub fn install(image: &Image) -> String {
     // SAFETY: `target` is either Phoenix's account panel Mute+Deafen controls pair builder (sret
     // `(AnyElement, AnyElement)`) or the function that adds the user panels host's last child (sret `Div`).
     // The arm64 entry forwards `x0..x6` and `x8`, the x86-64 detours forward every argument the target reads.
-    let hook = match unsafe { Hook::install(target, detour, &USER_AREA_TRAMP) } {
-        Ok(h) => h,
-        Err(err) => return format!("user_area: hook install failed at {target:#x}: {err}"),
+    let installed = if let Site::LastChild(_, _, Some(call)) = site {
+        crate::utils::hook::replace_direct_call(image, call, target, detour, || {
+            USER_AREA_TRAMP.store(target, Ordering::Release);
+            Ok(())
+        })
+    } else {
+        // SAFETY: the controls entry or unshared host entry forwards its verified native signature.
+        unsafe { Hook::install(target, detour, &USER_AREA_TRAMP) }.map(std::mem::forget)
     };
-    std::mem::forget(hook);
+    if let Err(err) = installed {
+        return format!("user_area: hook install failed at {target:#x}: {err}");
+    }
     ensure_spotify_poller();
     let what = match site {
         Site::Controls(_) => "account panel controls",
-        Site::LastChild(..) => "user panels host",
+        Site::LastChild(_, _, Some(_)) => "user panels host call",
+        Site::LastChild(_, _, None) => "user panels host",
     };
     #[cfg(target_arch = "aarch64")]
     let render = "";
@@ -2107,7 +2181,7 @@ pub fn install(image: &Image) -> String {
             PANELS_CHILD_CALLS.store(calls, Ordering::Relaxed);
             Ok(render)
         }),
-        Site::LastChild(_, render) => Ok(render),
+        Site::LastChild(_, render, _) => Ok(render),
     };
     #[cfg(target_arch = "x86_64")]
     let render = match render {
@@ -2128,13 +2202,105 @@ pub fn install(image: &Image) -> String {
         },
         Err(err) => format!(", {err}"),
     };
-    format!("user_area: hooked {what} at {:#x}{render}{inline}", target - image.base)
+    let installed_at = match site {
+        Site::LastChild(_, _, Some(call)) => call,
+        Site::Controls(_) | Site::LastChild(_, _, None) => target,
+    };
+    format!(
+        "user_area: hooked {what} at {:#x}{render}{inline}",
+        installed_at - image.base
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::utils::pins::{Address, Count, Index, Offset, Pins};
+
+    #[test]
+    fn arm64_account_hosts_refuse_an_entry_hook_without_a_scoped_call() {
+        let mut image = Image::new(0, 0);
+        image.arm64 = true;
+        assert!(matches!(
+            hook_target(&image, Site::LastChild(0, 0, None)),
+            Err(HookRefusal::NoArm64Entry(_))
+        ));
+    }
+
+    #[test]
+    fn the_native_account_host_uses_only_its_verified_direct_call() {
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
+            return;
+        };
+        let Site::LastChild(target, render, Some(call)) = locate(&image).unwrap() else {
+            panic!("ARM64 account host has no scoped call");
+        };
+        assert!(image.call_refs(target).contains(&call));
+        assert!(hook_target(&image, Site::LastChild(target, render, Some(call))).is_ok());
+        assert!(matches!(
+            hook_target(&image, Site::LastChild(target, render, None)),
+            Err(HookRefusal::NoArm64Entry(_))
+        ));
+        println!(
+            "verified account host call {:#x} -> {:#x}",
+            call - image.base,
+            target - image.base
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe extern "C-unwind" fn host_fixture(
+        host: *const Div,
+        child: usize,
+        out: *mut Div,
+    ) -> crate::utils::arm64::Pair {
+        // SAFETY: the test passes separate live Div slots through the native x8 entry.
+        unsafe {
+            std::ptr::copy_nonoverlapping(host.cast::<u8>(), out.cast::<u8>(), size_of::<Div>());
+            out.cast::<u8>().write(child as u8);
+        }
+        crate::utils::arm64::Pair(17, 23)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    core::arch::global_asm!(
+        ".globl _eq_user_area_host_fixture",
+        ".p2align 2",
+        "_eq_user_area_host_fixture:",
+        "mov x2, x8",
+        "b {fixture}",
+        fixture = sym host_fixture,
+    );
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn the_arm64_host_entry_preserves_the_output_and_register_return() {
+        unsafe extern "C-unwind" {
+            fn eq_user_area_host_fixture();
+        }
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                USER_AREA_TRAMP.store(self.0, Ordering::Release);
+            }
+        }
+        let _restore = Restore(USER_AREA_TRAMP.swap(eq_user_area_host_fixture as *const () as usize, Ordering::AcqRel));
+        let host = [42usize; size_of::<Div>() / size_of::<usize>()];
+        let mut output = [0usize; size_of::<Div>() / size_of::<usize>()];
+        // SAFETY: the local fixture has the verified two-word call ABI and a separate x8 Div output.
+        let result = unsafe {
+            crate::utils::arm64::call_sret(
+                eq_user_area_host_entry as *const () as usize,
+                std::ptr::addr_of_mut!(output).cast(),
+                [std::ptr::addr_of!(host) as usize, 7, 0, 0, 0, 0, 0, 0],
+            )
+        };
+        assert_eq!(result, crate::utils::arm64::Pair(17, 23));
+        assert_eq!(host, [42; size_of::<Div>() / size_of::<usize>()]);
+        assert_eq!(output[0], 7);
+        assert_eq!(&output[1..], &[42; size_of::<Div>() / size_of::<usize>() - 1]);
+        assert!(!IN_HOST_DETOUR.get());
+    }
 
     #[test]
     fn time_labels_round_down_to_the_second_and_stop_at_the_ceiling() {
@@ -2163,7 +2329,7 @@ mod tests {
                     );
                     pins.pin("panels_child_calls", panels.map(|(.., calls)| Count(calls)));
                 }
-                Site::LastChild(target, render) => {
+                Site::LastChild(target, render, _) => {
                     pins.address("last_child", target);
                     pins.address("render", render);
                     if !image.arm64 {
@@ -2206,7 +2372,7 @@ mod tests {
                     }
                     (target, 8)
                 }
-                Site::LastChild(target, render) => {
+                Site::LastChild(target, render, _) => {
                     assert!(render_window(&image, render).is_ok(), "{variable}");
                     let inline = locate_inline(&image).unwrap();
                     assert_eq!(

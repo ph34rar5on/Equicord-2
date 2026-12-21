@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use super::locate::{functions_referencing, unique_caller_of};
 use crate::api::{settings_model, styles};
-use crate::utils::flow::{self, Test, Value};
+use crate::utils::flow::{self, Holder, Test, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Image, Slots};
 use crate::utils::intern::{Interner, PoolFull};
-use crate::utils::ops::{Op, Target};
+use crate::utils::ops::{Compared, Cond, Condition, Op, Operand, Reg, Target};
 
 const MOST_FONT_FAMILIES: usize = 32;
 const MOST_FONT_FAMILY_BYTES: usize = 128;
@@ -32,18 +32,153 @@ static FONT_PENDING: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static FONT_PENDING_READY: AtomicBool = AtomicBool::new(false);
 static TEXT_SYSTEM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn hookable(image: &Image, target: usize) -> Result<(), String> {
-    if image.arm64 {
-        return Ok(());
-    }
     crate::utils::arguments::forwards(image, target, 2).map_err(|refusal| refusal.describe("FontLoader: hook target"))
+}
+
+fn unique_scalar_resolver(
+    image: &Image,
+    candidates: impl IntoIterator<Item = (usize, usize)>,
+    miss: usize,
+) -> Result<usize, String> {
+    let hits: BTreeSet<_> = candidates
+        .into_iter()
+        .filter(|&bounds| scalar_font_resolver(image, bounds, miss))
+        .map(|(start, _)| start)
+        .collect();
+    let [only] = hits.iter().copied().collect::<Vec<_>>()[..] else {
+        return Err(format!(
+            "TextSystem::resolve_font scalar result not unique ({} matches)",
+            hits.len()
+        ));
+    };
+    Ok(only)
+}
+
+fn scalar_font_resolver(image: &Image, bounds: (usize, usize), miss: usize) -> bool {
+    let mut result = None;
+    let mut tag = None;
+    let mut checked = None;
+    let mut payload = false;
+    flow::walk_with_output(image, bounds.0, bounds.1, |insn, state| {
+        if (0..31).map(Reg).any(|reg| {
+            insn.reads & reg.bit() != 0
+                && matches!(
+                    state.value(reg),
+                    Value::Output
+                        | Value::Offset {
+                            from: Holder::Output,
+                            ..
+                        }
+                        | Value::Loaded {
+                            from: Holder::Output,
+                            ..
+                        }
+                )
+        }) {
+            return ControlFlow::Break(false);
+        }
+        if checked.is_some_and(|error| insn.at >= error) {
+            result = None;
+            checked = None;
+            payload = false;
+        }
+        if let Op::Call(Target::Direct(callee)) = insn.op
+            && callee == miss
+            && state.argument(1) == Value::Argument(0)
+            && state.argument(2) == Value::Argument(1)
+            && let Value::Stack(at) = state.argument(0)
+            && let Value::Stack(frame) = state.value(Reg::SP)
+            && at >= frame
+            && at <= -16
+        {
+            result = Some(at);
+            tag = None;
+            checked = None;
+            payload = false;
+            return ControlFlow::Continue(());
+        }
+        if let Op::Load {
+            dst,
+            mem,
+            size,
+            pair: None,
+        } = insn.op
+            && let (Some(result), Value::Stack(at)) = (result, state.address(mem, 0))
+        {
+            if at == result && size == 4 {
+                tag = Some(dst);
+                checked = None;
+                return ControlFlow::Continue(());
+            }
+            if checked.is_some() && at == result + 8 && size == 8 && dst == Reg(0) {
+                payload = true;
+                return ControlFlow::Continue(());
+            }
+        }
+        if let Op::Branch(target) = insn.op
+            && target > insn.at
+            && target < bounds.1
+            && matches!(
+                insn.condition,
+                Some(Condition::Compared(
+                    Compared {
+                        lhs: Operand::Reg(reg),
+                        rhs: Operand::Imm(1),
+                        and: true,
+                        size: 4,
+                    },
+                    Cond::Equal,
+                )) if Some(reg) == tag
+            )
+        {
+            checked = Some(target);
+        } else if matches!(insn.op, Op::Branch(_)) {
+            result = None;
+            checked = None;
+            payload = false;
+        }
+        if matches!(insn.op, Op::Return) && payload {
+            return ControlFlow::Break(true);
+        }
+        if insn.writes & Reg(0).bit() != 0 || matches!(insn.op, Op::Call(_) | Op::Jump(_)) {
+            payload = false;
+        }
+        if matches!(insn.op, Op::Call(_) | Op::Jump(_) | Op::Return | Op::Trap) {
+            result = None;
+            tag = None;
+            checked = None;
+        }
+        if tag.is_some_and(|reg| insn.writes & reg.bit() != 0) {
+            tag = None;
+        }
+        ControlFlow::Continue(())
+    })
+    .unwrap_or(false)
 }
 
 pub fn locate_font_loader(image: &Image) -> Result<usize, String> {
     let ts_fns = functions_referencing(image, b"gpui::text_system");
     if ts_fns.is_empty() {
         return Err("gpui::text_system not found".to_owned());
+    }
+    if image.arm64 {
+        let misses: Vec<_> = functions_referencing(image, b"\x14failed to load font ")
+            .intersection(&ts_fns)
+            .copied()
+            .collect();
+        let [miss] = misses[..] else {
+            return Err(format!("font cache miss not unique ({} matches)", misses.len()));
+        };
+        return unique_scalar_resolver(
+            image,
+            image
+                .callers(miss)
+                .into_iter()
+                .filter_map(|site| image.function_start(site))
+                .filter_map(|caller| image.function_bounds(caller)),
+            miss,
+        );
     }
     let slow = ts_fns
         .iter()
@@ -449,7 +584,10 @@ extern "C" fn resolve_font_detour(text_system: *const c_void, font: *const [u8; 
 
 #[cfg(target_arch = "aarch64")]
 pub fn install(image: &Image) -> String {
-    match locate_font_loader(image) {
+    match locate_font_loader(image).and_then(|target| {
+        hookable(image, target)?;
+        Ok(target)
+    }) {
         Ok(target) => {
             INSTALLED.store(true, Ordering::Release);
             sync_font_loader_state();
@@ -508,6 +646,128 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use super::*;
 
+    fn resolver_fixture(words: &[u32]) -> (Vec<u8>, Image, (usize, usize), usize) {
+        let code = 0x40;
+        let body_bytes = 4 * words.len();
+        let mut memory = vec![0; code + 2 * body_bytes + 4];
+        for copy in 0..2 {
+            for (index, &word) in words.iter().enumerate() {
+                let at = code + copy * body_bytes + 4 * index;
+                let word = if index == 4 {
+                    // ASM: bl to the shared cache-miss fixture after both wrappers.
+                    0x9400_0000 | ((code + 2 * body_bytes - at) / 4) as u32
+                } else {
+                    word
+                };
+                memory[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        memory[code + 2 * body_bytes..].copy_from_slice(&0xd420_0000u32.to_le_bytes());
+        let mut image = Image::new(memory.as_ptr() as usize, memory.len());
+        image.arm64 = true;
+        let start = image.base + code;
+        let end = start + 4 * words.len();
+        (memory, image, (start, end), start + 2 * body_bytes)
+    }
+
+    fn scalar_resolver_words() -> Vec<u32> {
+        // ASM: sub sp, sp, #32; mov x2, x1; mov x1, x0; mov x0, sp; bl miss;
+        // ldr w8, [sp]; tbz w8, #0, error; ldr x0, [sp, #8]; add sp, sp, #32; ret; error: brk #0.
+        vec![
+            0xd100_83ff,
+            0xaa01_03e2,
+            0xaa00_03e1,
+            0x9100_03e0,
+            0x9400_0007,
+            0xb940_03e8,
+            0x3600_0088,
+            0xf940_07e0,
+            0x9100_83ff,
+            0xd65f_03c0,
+            0xd420_0000,
+        ]
+    }
+
+    #[test]
+    fn the_resolver_checks_the_cache_miss_result_and_returns_its_font_id() {
+        let (_memory, image, bounds, miss) = resolver_fixture(&scalar_resolver_words());
+        assert!(scalar_font_resolver(&image, bounds, miss));
+    }
+
+    #[test]
+    fn a_result_returning_wrapper_cannot_be_hooked_as_a_scalar_resolver() {
+        let mut words = scalar_resolver_words();
+        // ASM: mov x0, x8, forwarding the hidden return pointer.
+        words[3] = 0xaa08_03e0;
+        let (_memory, image, bounds, miss) = resolver_fixture(&words);
+        assert!(!scalar_font_resolver(&image, bounds, miss));
+    }
+
+    #[test]
+    fn the_cache_miss_must_receive_the_original_font_argument() {
+        let mut words = scalar_resolver_words();
+        // ASM: mov x2, x3.
+        words[1] = 0xaa03_03e2;
+        let (_memory, image, bounds, miss) = resolver_fixture(&words);
+        assert!(!scalar_font_resolver(&image, bounds, miss));
+    }
+
+    #[test]
+    fn a_payload_return_without_a_success_tag_check_is_refused() {
+        let mut words = scalar_resolver_words();
+        // ASM: nop.
+        words[6] = 0xd503_201f;
+        let (_memory, image, bounds, miss) = resolver_fixture(&words);
+        assert!(!scalar_font_resolver(&image, bounds, miss));
+    }
+
+    #[test]
+    fn checking_another_result_bit_does_not_prove_success() {
+        let mut words = scalar_resolver_words();
+        // ASM: tbz w8, #1, error.
+        words[6] = 0x3608_0088;
+        let (_memory, image, bounds, miss) = resolver_fixture(&words);
+        assert!(!scalar_font_resolver(&image, bounds, miss));
+    }
+
+    #[test]
+    fn returning_an_unrelated_stack_word_is_not_a_font_id() {
+        let mut words = scalar_resolver_words();
+        // ASM: ldr x0, [sp, #16].
+        words[7] = 0xf940_0be0;
+        let (_memory, image, bounds, miss) = resolver_fixture(&words);
+        assert!(!scalar_font_resolver(&image, bounds, miss));
+    }
+
+    #[test]
+    fn two_verified_scalar_resolvers_are_refused_as_ambiguous() {
+        let (_memory, image, bounds, miss) = resolver_fixture(&scalar_resolver_words());
+        let other = (bounds.1, miss);
+        assert!(scalar_font_resolver(&image, other, miss));
+        assert_eq!(
+            unique_scalar_resolver(&image, [bounds, other], miss),
+            Err("TextSystem::resolve_font scalar result not unique (2 matches)".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_result_pointer_below_the_reserved_frame_is_refused() {
+        let mut words = scalar_resolver_words();
+        // ASM: sub x0, sp, #16.
+        words[3] = 0xd100_43e0;
+        let (_memory, image, bounds, miss) = resolver_fixture(&words);
+        assert!(!scalar_font_resolver(&image, bounds, miss));
+    }
+
+    #[test]
+    fn an_intervening_call_invalidates_the_cache_miss_result() {
+        let mut words = scalar_resolver_words();
+        // ASM: bl to another callee in place of the tag load.
+        words[5] = 0x9400_0006;
+        let (_memory, image, bounds, miss) = resolver_fixture(&words);
+        assert!(!scalar_font_resolver(&image, bounds, miss));
+    }
+
     #[test]
     fn changing_the_font_reuses_one_cell_per_family_up_to_the_cap() {
         assert_eq!(publish_font_family(&FONT_LOADER_FAMILY, "nobody sans"), Ok(()));
@@ -560,6 +820,7 @@ mod tests {
             return;
         };
         let font_loader = locate_font_loader(&image).expect("FontLoader");
+        hookable(&image, font_loader).expect("FontLoader argument forwarding");
         assert!(font_loader > image.base);
         crate::utils::pins::Pins::open(&image, "font_loader").address("resolve_font", font_loader);
     }

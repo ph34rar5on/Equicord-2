@@ -295,7 +295,7 @@ mod native {
     };
     use crate::components::gpui;
     use crate::utils::arguments::{Abi, Refusal, abi, forwards};
-    use crate::utils::arm64::{self, Addressing, Ins};
+    use crate::utils::arm64::{self, Ins};
     use crate::utils::hook::{Hook, replace_direct_call};
     use crate::utils::image::{Callees, Image};
     use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, OpKind, Register};
@@ -356,41 +356,40 @@ mod native {
     }
 
     fn arm_mode(image: &Image, profile: usize, modal_site: usize) -> Option<usize> {
-        let entry = arm_code(image, profile, profile + 0x90)?;
-        let start = modal_site.checked_sub(0x150)?.max(profile);
-        let code = arm_code(image, start, modal_site)?;
-        let branch = code
-            .iter()
-            .rposition(|ins| matches!(ins, Ins::BCond { cond: 1, target } if *target > modal_site))?;
-        let Ins::Add {
-            rd: 31,
-            rn: mode,
-            imm: -1,
-            flags: true,
-        } = *code.get(branch.checked_sub(1)?)?
-        else {
+        let (start, end) = image.function_bounds(profile)?;
+        if start != profile || !(start..end).contains(&modal_site) {
             return None;
-        };
-        let load = code[..branch - 1].iter().rposition(|ins| {
-            matches!(ins,
-                Ins::Load { rt, size: 1, mode: Addressing::Offset, simd: false, .. } if *rt == mode
-            )
-        })?;
-        let Ins::Load { rn: base, offset, .. } = code[load] else {
-            return None;
-        };
-        let Ins::Add { rn: card, imm, .. } = code[..load]
-            .iter()
-            .rev()
-            .copied()
-            .find(|ins| matches!(ins, Ins::Add { rd, flags: false, .. } if *rd == base))?
-        else {
-            return None;
-        };
-        entry
-            .contains(&Ins::MovReg { rd: card, rm: 0 })
-            .then(|| usize::try_from(imm + offset).ok())
-            .flatten()
+        }
+        arm_mode_between(image, profile, modal_site, end)
+    }
+
+    fn arm_mode_between(image: &Image, profile: usize, modal_site: usize, end: usize) -> Option<usize> {
+        use crate::utils::flow::{self, Holder, Value};
+        use crate::utils::ops::{Cond, Op};
+        use std::ops::ControlFlow;
+
+        let mut fields = BTreeSet::new();
+        flow::walk_with_output::<()>(image, profile, modal_site, |insn, state| {
+            if let Op::Branch(target) = insn.op
+                && target > modal_site
+                && target < end
+                && let Some(test) = state.test(insn)
+                && test.cond == Cond::NotEqual
+                && !test.and
+                && test.rhs == Value::Constant(1)
+                && let Value::Loaded {
+                    from: Holder::Argument(0),
+                    offset,
+                    size: 1,
+                } = test.lhs
+                && let Ok(offset) = usize::try_from(offset)
+            {
+                fields.insert(offset);
+            }
+            ControlFlow::Continue(())
+        });
+        let field = fields.pop_first()?;
+        fields.is_empty().then_some(field)
     }
 
     fn x86_mode(image: &Image, profile: usize, modal_site: usize, card: Register) -> Option<usize> {
@@ -890,12 +889,87 @@ mod native {
 
     #[cfg(test)]
     #[test]
+    fn profile_mode_follows_the_card_argument_past_unrelated_setup() {
+        // ASM: add x19, x0, #1, lsl #12; ldrb w8, [x19, #0x300]; nops;
+        // mov x2, #1; cmp w8, #1; b.ne past_modal; bl modal; ret; ret.
+        let mut words = vec![0x9140_0413u32, 0x394c_0268];
+        words.extend([0xd503_201f; 100]);
+        words.extend([
+            0xd280_0022,
+            0x7100_051f,
+            0x5400_0061,
+            0x9400_0000,
+            0xd65f_03c0,
+            0xd65f_03c0,
+        ]);
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut image = Image::new(bytes.as_ptr() as usize, bytes.len());
+        image.arm64 = true;
+        assert_eq!(
+            arm_mode_between(&image, image.base, image.base + 105 * 4, image.base + image.size),
+            Some(0x1300)
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn profile_mode_refuses_a_field_of_another_argument() {
+        // ASM: ldrb w8, [x1, #0x300]; cmp w8, #1; b.ne past_modal; bl modal; ret; ret.
+        let words = [
+            0x394c_0028u32,
+            0x7100_051f,
+            0x5400_0061,
+            0x9400_0000,
+            0xd65f_03c0,
+            0xd65f_03c0,
+        ];
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut image = Image::new(bytes.as_ptr() as usize, bytes.len());
+        image.arm64 = true;
+        assert_eq!(
+            arm_mode_between(&image, image.base, image.base + 12, image.base + image.size),
+            None
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn profile_mode_refuses_two_card_fields_that_can_skip_the_modal() {
+        // ASM: ldrb w8, [x0, #0x300]; cmp w8, #1; b.ne past_modal;
+        // ldrb w8, [x0, #0x301]; cmp w8, #1; b.ne past_modal; bl modal; ret; ret.
+        let words = [
+            0x394c_0008u32,
+            0x7100_051f,
+            0x5400_00c1,
+            0x394c_0408,
+            0x7100_051f,
+            0x5400_0061,
+            0x9400_0000,
+            0xd65f_03c0,
+            0xd65f_03c0,
+        ];
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut image = Image::new(bytes.as_ptr() as usize, bytes.len());
+        image.arm64 = true;
+        assert_eq!(
+            arm_mode_between(&image, image.base, image.base + 24, image.base + image.size),
+            None
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
     fn locates_the_profile_nickname_row() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
             let sites = locate(&image).unwrap_or_else(|error| panic!("{variable}: {error}"));
+            println!(
+                "verified profile mode +{:#x}, modal row call {:#x}",
+                sites.full.mode_offset,
+                sites.full.site - image.base
+            );
             assert_ne!(sites.profile, sites.username_row);
             if let Some((site, target)) = sites.header_call {
                 assert!(image.call_refs(target).contains(&site));

@@ -2283,6 +2283,7 @@ impl Gpui {
         self.raster(asset, [width, height], 0.0, true, None)
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) fn animated_cover_fill_width(&self, asset: &str, height: f32, radius: f32, id: u64) -> Div {
         let width = (u64::from(1.0f32.to_bits()) << 32) | 2;
         let height = u64::from((height * zoom()).to_bits()) << 32;

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -11,11 +12,14 @@ use crate::plugin_api::extensions;
 use crate::plugin_api::notifications;
 use crate::plugins::natives;
 use crate::utils::arm64::{self, Ins};
+use crate::utils::flow::{self, Value as NativeValue};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Callees, Image};
+use crate::utils::ops::{self, Op, Target as CallTarget};
 
 const WORKSPACE: &str = "discord_desktop_workspace::workspace::Workspace";
 const LINK: &[u8] = b"discord_desktop_workspace::nav::channel_links::<impl discord_desktop_workspace::workspace::Workspace>::open_channel_link::{{closure}}";
+const LINK_AS: &[u8] = b"discord_desktop_workspace::nav::channel_links::<impl discord_desktop_workspace::workspace::Workspace>::open_channel_link_as::{{closure}}";
 
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static UPDATE: AtomicUsize = AtomicUsize::new(0);
@@ -66,17 +70,7 @@ fn caller_functions(image: &Image, function: usize) -> Vec<usize> {
 }
 
 fn locate(image: &Image) -> Result<Found, String> {
-    let mut opens: Vec<usize> = Vec::new();
-    for mut function in functions_referencing(image, LINK) {
-        while let [caller] = caller_functions(image, function)[..] {
-            function = caller;
-        }
-        opens.push(function);
-    }
-    opens.dedup();
-    let [open] = opens[..] else {
-        return Err(format!("open_channel_link not unique ({} matches)", opens.len()));
-    };
+    let open = locate_open(image)?;
     let file = b"ops/navigation.rs";
     let logged = image.functions_at_column(file, 44);
     let mut selects = image.functions_at_column(file, 26);
@@ -94,11 +88,89 @@ fn locate(image: &Image) -> Result<Found, String> {
     let [show] = shows.into_keys().collect::<Vec<_>>()[..] else {
         return Err("show_channel not unique".to_owned());
     };
+    if image.arm64 {
+        crate::utils::arguments::forwards(image, show, 5).map_err(|refusal| refusal.describe("show_channel"))?;
+    }
+    let update = locate_update(image)?;
+    crate::utils::arguments::forwards(image, update, 6).map_err(|refusal| refusal.describe("update_entity"))?;
     Ok(Found {
         show: x86_entry(image, show, 5)?,
         open,
-        update: locate_update(image)?,
+        update,
     })
+}
+
+fn open_roots(image: &Image, anchor: &[u8]) -> Result<Vec<usize>, String> {
+    let mut opens: Vec<usize> = Vec::new();
+    for mut function in functions_referencing(image, anchor) {
+        let mut seen = std::collections::BTreeSet::new();
+        while let [caller] = caller_functions(image, function)[..] {
+            if !seen.insert(function) || seen.len() > 16 {
+                return Err("open_channel_link caller chain cycles or exceeds 16 functions".to_owned());
+            }
+            function = caller;
+        }
+        opens.push(function);
+    }
+    opens.sort_unstable();
+    opens.dedup();
+    Ok(opens)
+}
+
+fn default_link_arguments(arguments: &[NativeValue; 9]) -> bool {
+    *arguments
+        == [
+            NativeValue::Argument(0),
+            NativeValue::Argument(1),
+            NativeValue::Argument(2),
+            NativeValue::Argument(3),
+            NativeValue::Argument(4),
+            NativeValue::Argument(5),
+            NativeValue::Constant(0),
+            NativeValue::Argument(6),
+            NativeValue::Argument(7),
+        ]
+}
+
+fn default_link_wrapper(image: &Image, start: usize, end: usize, root: usize) -> bool {
+    let branches: Vec<_> = ops::code(image, start, end)
+        .into_iter()
+        .filter(|insn| matches!(insn.op, Op::Call(_) | Op::Jump(_) | Op::Branch(_)))
+        .collect();
+    let [branch] = branches.as_slice() else {
+        return false;
+    };
+    if !matches!(branch.op, Op::Call(CallTarget::Direct(target)) | Op::Jump(CallTarget::Direct(target)) if target == root)
+    {
+        return false;
+    }
+    flow::walk(image, start, end, |insn, state| {
+        if insn.at == branch.at {
+            return ControlFlow::Break(default_link_arguments(&std::array::from_fn(|n| state.argument(n))));
+        }
+        ControlFlow::Continue(())
+    }) == Some(true)
+}
+
+fn locate_open(image: &Image) -> Result<usize, String> {
+    let mut opens = open_roots(image, LINK)?;
+    for root in open_roots(image, LINK_AS)? {
+        for wrapper in caller_functions(image, root) {
+            let Some((start, end)) = image.function_bounds(wrapper).filter(|&(start, _)| start == wrapper) else {
+                continue;
+            };
+            if default_link_wrapper(image, start, end, root) {
+                opens.push(wrapper);
+            }
+        }
+    }
+    opens.sort_unstable();
+    opens.dedup();
+    let [open] = opens[..] else {
+        return Err(format!("open_channel_link not unique ({} matches)", opens.len()));
+    };
+    crate::utils::arguments::forwards(image, open, 8).map_err(|refusal| refusal.describe("open_channel_link"))?;
+    Ok(open)
 }
 
 fn locate_update(image: &Image) -> Result<usize, String> {
@@ -270,6 +342,78 @@ mod tests {
     use serde_json::json;
 
     use super::Target;
+    use crate::utils::flow::Value as NativeValue;
+
+    fn default_arguments() -> [NativeValue; 9] {
+        [
+            NativeValue::Argument(0),
+            NativeValue::Argument(1),
+            NativeValue::Argument(2),
+            NativeValue::Argument(3),
+            NativeValue::Argument(4),
+            NativeValue::Argument(5),
+            NativeValue::Constant(0),
+            NativeValue::Argument(6),
+            NativeValue::Argument(7),
+        ]
+    }
+
+    #[test]
+    fn the_default_link_wrapper_inserts_only_the_unpicked_flag() {
+        assert!(super::default_link_arguments(&default_arguments()));
+        let mut picked = default_arguments();
+        picked[6] = NativeValue::Constant(1);
+        assert!(!super::default_link_arguments(&picked));
+    }
+
+    #[test]
+    fn every_forwarded_link_argument_needs_its_original_provenance() {
+        for index in [0, 1, 2, 3, 4, 5, 7, 8] {
+            let mut arguments = default_arguments();
+            arguments[index] = NativeValue::Unknown;
+            assert!(!super::default_link_arguments(&arguments), "argument {index}");
+        }
+    }
+
+    #[test]
+    fn the_new_nine_argument_entry_cannot_be_called_as_the_old_entry() {
+        let arguments = std::array::from_fn(|index| NativeValue::Argument(index as u8));
+        assert!(!super::default_link_arguments(&arguments));
+    }
+
+    const LINK_WRAPPER: [u32; 11] = [
+        // ASM: sub sp,sp,#32; stp x29,x30,[sp,#16]; add x29,sp,#16; mov x8,x6; str x7,[sp];
+        // mov w6,#0; mov x7,x8; bl +16; ldp x29,x30,[sp,#16]; add sp,sp,#32; ret.
+        0xd10083ff, 0xa9017bfd, 0x910043fd, 0xaa0603e8, 0xf90003e7, 0x52800006, 0xaa0803e7, 0x94000004, 0xa9417bfd,
+        0x910083ff, 0xd65f03c0,
+    ];
+
+    fn matches_wrapper(words: &[u32]) -> bool {
+        let memory: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut image = crate::utils::image::Image::new(memory.as_ptr() as usize, memory.len());
+        image.arm64 = true;
+        super::default_link_wrapper(&image, image.base, image.base + memory.len(), image.base + 44)
+    }
+
+    #[test]
+    fn the_arm64_wrapper_moves_context_to_the_ninth_slot_without_losing_flags() {
+        assert!(matches_wrapper(&LINK_WRAPPER));
+        let mut picked = LINK_WRAPPER;
+        // ASM: mov w6,#1.
+        picked[5] = 0x52800026;
+        assert!(!matches_wrapper(&picked));
+    }
+
+    #[test]
+    fn a_wrapper_that_drops_context_or_performs_another_call_is_refused() {
+        let mut missing_context = LINK_WRAPPER;
+        missing_context[4] = crate::utils::arm64::NOP;
+        assert!(!matches_wrapper(&missing_context));
+        let mut another_call = LINK_WRAPPER;
+        // ASM: blr x9.
+        another_call[8] = 0xd63f0120;
+        assert!(!matches_wrapper(&another_call));
+    }
 
     #[test]
     fn locates_the_navigation() {

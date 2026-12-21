@@ -12,6 +12,8 @@ const INLINE_COUNT: usize = 2;
 const INLINE_BYTES: usize = INLINE_COUNT * size_of::<AnyElement>();
 
 static USER_PANEL: OnceLock<Layer> = OnceLock::new();
+mod account_call;
+pub(crate) use account_call::locate as user_panel_call;
 #[cfg(all(windows, target_arch = "x86_64"))]
 static CHILDREN: OnceLock<usize> = OnceLock::new();
 

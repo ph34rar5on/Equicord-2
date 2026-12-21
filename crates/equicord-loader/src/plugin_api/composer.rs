@@ -5,10 +5,12 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{LazyLock, Mutex, OnceLock};
+#[cfg(target_arch = "x86_64")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
+#[cfg(target_arch = "x86_64")]
 use crate::api::gateway;
 use crate::patches::locate::functions_referencing;
 use crate::plugins::natives;
@@ -17,14 +19,19 @@ use crate::utils::image::{Image, Slots};
 use crate::utils::ops::{Op, Target};
 
 const EDITOR_TYPE: &[u8] = b"mana_gpui::components::rich_text::state::RichTextState";
+#[cfg(target_arch = "x86_64")]
 const TEXT_LIMIT: usize = 32 << 10;
+#[cfg(target_arch = "x86_64")]
 const MOST_CHANNELS: usize = 512;
+#[cfg(target_arch = "x86_64")]
 const MOST_PANES: usize = 8;
 
 #[derive(Debug)]
 struct Fields {
     editor: usize,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     lookup: usize,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     entities: usize,
     text: usize,
 }
@@ -36,6 +43,7 @@ struct Draft {
 
 static FIELDS: OnceLock<Fields> = OnceLock::new();
 static DRAFTS: LazyLock<Mutex<HashMap<u64, Draft>>> = LazyLock::new(Mutex::default);
+#[cfg(target_arch = "x86_64")]
 static PANES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
 
 fn loaded(value: flow::Value, holder: Holder) -> Option<(i64, u8)> {
@@ -122,6 +130,7 @@ fn locate(image: &Image) -> Result<Fields, String> {
 /// # Safety
 ///
 /// `pane` is the ChatPaneView and `cx` its Context the composer builder was called with, on the main thread.
+#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
     let Some(fields) = FIELDS.get() else { return };
     if channel == 0 {
