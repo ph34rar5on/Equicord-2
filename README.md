@@ -69,6 +69,10 @@ just launch "/path/to/Discord Phoenix.app"
 
 It copies Phoenix to `~/Applications/Equicord Phoenix.app`, signs the copy and starts it with Equicord loaded.
 
+With no path, `just launch` looks for Discord Development or Discord Phoenix in
+`/Applications`, then the newest packaged Phoenix build under
+`~/Library/Application Support/discord`. It does not select the normal Electron app.
+
 The log is in `~/.local/share/equicord/equicord.log` on Linux and macOS.
 
 ## Contributing

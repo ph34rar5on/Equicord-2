@@ -80,6 +80,45 @@ pub fn executable(bundle: &Path) -> Result<PathBuf, BundleError> {
     from_info_plist(bundle, miss)
 }
 
+pub fn installed(discord: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(discord)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let version = name
+                .to_str()?
+                .strip_prefix("phoenix-")?
+                .split('.')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            let build = entry.path();
+            let exe = packaging::runtime_executable(&build).ok()?;
+            let relative = exe.strip_prefix(&build).ok()?;
+            let parts: Vec<_> = relative.components().collect();
+            let [
+                Component::Normal(app),
+                Component::Normal(contents),
+                Component::Normal(macos),
+                Component::Normal(_),
+            ] = parts.as_slice()
+            else {
+                return None;
+            };
+            if Path::new(app).extension().is_none_or(|ext| ext != "app")
+                || *contents != "Contents"
+                || *macos != "MacOS"
+                || !exe.is_file()
+            {
+                return None;
+            }
+            Some((version, build.join(app)))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, bundle)| bundle)
+}
+
 fn from_info_plist(bundle: &Path, packaging: PackagingMiss) -> Result<PathBuf, BundleError> {
     let plist = bundle.join(INFO_PLIST);
     let file = match std::fs::File::open(&plist) {
@@ -190,6 +229,68 @@ mod tests {
 
     fn with_plist(build: &Path, plist: &[u8]) {
         std::fs::write(build.join("Discord Canary.app").join(INFO_PLIST), plist).unwrap();
+    }
+
+    fn installed_build(discord: &Path, version: &str, runtime: &str) -> PathBuf {
+        let build = discord.join(format!("phoenix-{version}"));
+        let exe = build.join(runtime);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"fixture").unwrap();
+        with_packaging(&build, runtime);
+        build
+    }
+
+    #[test]
+    fn discovery_chooses_the_numerically_newest_installed_bundle() {
+        let discord = build_with("discovery-order");
+        let runtime = "Discord.app/Contents/MacOS/Discord";
+        installed_build(&discord, "2.0.9", runtime);
+        let newest = installed_build(&discord, "2.0.10", runtime);
+        installed_build(&discord, "invalid", runtime);
+        std::fs::create_dir_all(discord.join("phoenix-3.0.1")).unwrap();
+        assert_eq!(installed(&discord), Some(newest.join("Discord.app")));
+        std::fs::remove_dir_all(discord).unwrap();
+    }
+
+    #[test]
+    fn discovery_skips_a_build_with_a_missing_executable() {
+        let discord = build_with("discovery-missing-exe");
+        let runtime = "Discord.app/Contents/MacOS/Discord";
+        let older = installed_build(&discord, "2.0.9", runtime);
+        let newest = installed_build(&discord, "2.0.10", runtime);
+        std::fs::remove_file(newest.join(runtime)).unwrap();
+        assert_eq!(installed(&discord), Some(older.join("Discord.app")));
+        std::fs::remove_dir_all(discord).unwrap();
+    }
+
+    #[test]
+    fn discovery_refuses_executables_outside_a_direct_app_bundle() {
+        let discord = build_with("discovery-non-bundle");
+        for (case, runtime) in [
+            "Discord",
+            "Discord/Contents/MacOS/Discord",
+            "Discord.app/Resources/MacOS/Discord",
+            "Discord.app/Contents/Resources/Discord",
+            "nested/Discord.app/Contents/MacOS/Discord",
+            "Discord.app/Contents/MacOS/nested/Discord",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            installed_build(&discord, &format!("2.0.{case}"), runtime);
+        }
+        assert_eq!(installed(&discord), None);
+        std::fs::remove_dir_all(discord).unwrap();
+    }
+
+    #[test]
+    fn discovery_does_not_use_unrelated_apps_or_unusable_packaging() {
+        let discord = build_with("discovery-unusable");
+        let build = installed_build(&discord, "2.0.1", "Discord.app/Contents/MacOS/Discord");
+        std::fs::write(build.join(packaging::PACKAGING), b"not json").unwrap();
+        assert_eq!(installed(&discord), None);
+        std::fs::remove_dir_all(&discord).unwrap();
+        assert_eq!(installed(&discord), None);
     }
 
     #[test]

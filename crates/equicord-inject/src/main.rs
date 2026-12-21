@@ -22,10 +22,15 @@ fn main() {
     #[cfg(target_os = "macos")]
     let target = args.next().unwrap_or_else(|| {
         let dev = PathBuf::from("/Applications/Discord Development.app");
+        let standalone = PathBuf::from("/Applications/Discord Phoenix.app");
         if dev.exists() {
             dev
+        } else if standalone.exists() {
+            standalone
         } else {
-            PathBuf::from("/Applications/Discord Phoenix.app")
+            std::env::var_os("HOME")
+                .and_then(|home| bundle::installed(&PathBuf::from(home).join("Library/Application Support/discord")))
+                .unwrap_or(standalone)
         }
     });
     #[cfg(not(target_os = "macos"))]
