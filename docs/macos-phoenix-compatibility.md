@@ -54,6 +54,10 @@ cargo test --offline -p equicord-loader patches::push_access::tests::locates_the
 The command should pass on the build above. Survey mode does not write locator
 pins. A test with its image variable unset does not validate that platform.
 
+If the launcher-managed bundle already has Equicord installed, use the
+untouched executable under `Discord.app.equicord-backup/original.app/Contents/MacOS`
+for offline tests that expect an unmodified image.
+
 To repeat the full validation with the same image:
 
 ```sh
@@ -143,12 +147,101 @@ missing target with a guessed address or change pins to hide a refusal.
 - Composer draft tracking is unavailable because the arm64 chat-bar hook
   supplies no pane.
 
-### Update watching
+### Standalone-copy update watching
 
 The generated app copy does not run inside a `phoenix-<version>` directory.
 Repatch therefore reported that Phoenix updates are not watched for that copy.
 After a source update, rebuild as needed and rerun the injector against the
 new native bundle rather than assuming the existing copy was updated.
+
+## Launcher-managed installation
+
+To keep regular Discord's native/Electron toggle as the single control, quit
+Phoenix, build Equicord and run `just inject`. It reads the `next` version from
+`~/Library/Application Support/discord/install-state/phoenix.toml` rather than
+choosing the numerically newest directory. The packaged executable must be
+directly inside a native app's `Contents/MacOS`, without symlink escapes.
+
+The native executable gains a dependency on its own
+`Contents/Frameworks/libequicord.dylib`. The normal launcher, Electron's mod
+bootstrap, bundle identity, URL handlers, accounts and toggle preference are
+not edited. Phoenix keeps its natural allocator re-exec and normal launcher
+data paths. Equicord uses persistent `~/.local/share/equicord` storage unless
+`EQUICORD_HOME` is explicitly overridden.
+
+### Verified launcher round trip
+
+On 2026-12-22 (UTC), the launcher-managed installation was verified on the same
+Phoenix 2.0.101989 arm64 build. A staged bundle first executed without a DYLD
+preload, completed its natural allocator re-exec, loaded the bundle-contained
+dylib and passed a 60-second soak. Staged uninstall restored the exact original
+bundle inventory and valid vendor signature.
+
+The initial live attempt was rejected by AMFI for retaining vendor-restricted
+entitlements in a local signature. After correcting the signing policy below,
+the user operated Discord's own settings toggle in both directions:
+
+- Electron to Phoenix opened the native executable inside the launcher's
+  selected `phoenix-2.0.101989` folder. Its installed dylib was confirmed
+  mapped, the hook self-test and settings installation completed, the update
+  watcher started, and the log reported `366 loaded (6 active)`. It passed a
+  further 60-second live soak.
+- Phoenix to Electron closed the native client and opened the versioned
+  Electron installation. The user confirmed Illegalcord was visible, and the
+  existing bootstrap still required `~/IllegalcordPlus/dist/desktop`.
+
+The launcher executable, Electron bootstrap and version selection record
+were unchanged. The toggle itself changed the client preference as expected.
+The original native backup was retained. UI scripting was unavailable, so the
+user performed the toggles while process paths, logs and library mappings were
+checked. This does not clear the other macOS limitations listed above.
+
+### Backup and removal
+
+The installer makes a full original backup at
+`Discord.app.equicord-backup/original.app`, beside the selected native bundle.
+`install.json` in that backup directory records the original and installed
+bundle inventories and loader identity. Existing backups are not overwritten.
+Staging, signing and signature verification complete before an atomic bundle
+exchange. Signing failure leaves the live app unchanged.
+
+The local signature retains only existing camera, microphone and network
+boolean entitlements. Discord's team/application identifiers, associated
+domains, shared keychain groups and other vendor-restricted grants cannot
+accompany an ad-hoc signature: macOS rejects that app at execution even when
+on-disk signature verification passes. The installer does not disable system
+protections or grant new entitlements. Vendor-specific integrations may be
+unavailable, and local signing can require another login or permission prompt.
+Stored account data and keychain contents are not changed.
+
+Repeat `just inject` to update the loader after rebuilding, with Phoenix
+closed. `just uninject` restores owned native builds under that launcher root,
+not Electron, and leaves an `equicord-disabled` marker to stop repatching.
+Another successful explicit install re-enables it.
+
+Changes to bundle files, permissions or backup state cause a refusal rather
+than an overwrite. Missing installed libraries and unrecorded old installations
+are not accepted as healthy installs. Keep the backup when any operation fails.
+An interrupted transaction may leave a lock or staged bundle that needs manual
+inspection. Do not remove those while an installer, uninstaller or watcher is
+active, and do not discard the original backup to force a retry.
+
+### Update limitations
+
+- While launcher-managed Phoenix is running, the existing watcher uses the
+  same backend to patch the next selected native build.
+- The watcher polls once per second and retries errors once per minute.
+  An immediate restart can race it. No watcher runs while Phoenix is closed,
+  and replacing a bundle without changing the version record may not trigger
+  it. Rerun `just inject` after an update if Equicord is missing.
+- New builds without safe load-command space or compatible architecture are
+  refused. Revalidate them rather than assuming earlier locator results apply.
+- The in-app Equicord updater may check for releases but refuses to replace a
+  dylib inside an app bundle. Quit Phoenix, rebuild and rerun `just inject`
+  instead. The Electron/Illegalcord updater is unaffected.
+- Installation does not add or expose Discord's native/Electron settings
+  switch. Actual UI toggle behavior must be verified through the normal
+  launcher, separately from startup or editing launcher state.
 
 ### Still unverified
 

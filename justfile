@@ -75,6 +75,24 @@ build-inject: build
 uninject:
     cargo run --release -p equicord-inject -- --uninstall
 
+# Install into the Phoenix build selected by regular Discord (macOS)
+[macos]
+[positional-arguments]
+inject *args:
+    target/release/equicord-inject --install "$@"
+
+# Build, then install into regular Discord's Phoenix bundle (macOS)
+[macos]
+[positional-arguments]
+build-inject *args: build
+    target/release/equicord-inject --install "$@"
+
+# Restore launcher-managed Phoenix bundles and disable automatic repatching (macOS)
+[macos]
+[positional-arguments]
+uninject *args:
+    cargo run --release -p equicord-inject -- --uninstall "$@"
+
 # Run equicord-devkit, a separate workspace. Pass the Discord binary
 [unix]
 [positional-arguments]

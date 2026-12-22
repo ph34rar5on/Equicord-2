@@ -1,5 +1,9 @@
 #[cfg(not(windows))]
 fn main() {
+    #[cfg(target_os = "macos")]
+    if macos::command() {
+        return;
+    }
     use std::os::unix::process::CommandExt;
     use std::path::PathBuf;
     use std::process::Command;
@@ -156,6 +160,19 @@ mod packaging;
 
 #[cfg(any(target_os = "macos", test))]
 mod bundle;
+
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "macos")]
+#[path = "../../equicord-loader/src/patches/repatch/macho.rs"]
+mod macho;
+
+#[cfg(target_os = "macos")]
+enum Patched {
+    Now,
+    Already,
+}
 
 #[cfg(windows)]
 mod branding;

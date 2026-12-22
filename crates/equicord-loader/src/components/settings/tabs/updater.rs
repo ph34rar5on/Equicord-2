@@ -151,6 +151,20 @@ pub(crate) fn module() -> Result<PathBuf, &'static str> {
         })
 }
 
+const BUNDLE_UPDATE_REFUSAL: &str =
+    "In-app updates cannot replace bundle-installed Equicord on macOS. Quit Phoenix, rebuild and run just inject.";
+
+fn bundle_library(path: &Path) -> bool {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    resolved
+        .ancestors()
+        .any(|parent| parent.extension().is_some_and(|ext| ext == "app"))
+}
+
+fn update_refusal(path: &Path) -> Option<&'static str> {
+    (cfg!(target_os = "macos") && bundle_library(path)).then_some(BUNDLE_UPDATE_REFUSAL)
+}
+
 fn aside(path: &Path) -> std::io::Result<PathBuf> {
     let mut moved = path.as_os_str().to_owned();
     let stamp = SystemTime::now()
@@ -163,6 +177,9 @@ fn aside(path: &Path) -> std::io::Result<PathBuf> {
 
 // A loaded module can be renamed but not overwritten.
 fn replace(live: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(reason) = update_refusal(live) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, reason));
+    }
     let mut staged = live.as_os_str().to_owned();
     staged.push(".new");
     fs::write(&staged, bytes)?;
@@ -427,6 +444,12 @@ fn update() {
         return;
     };
     let download = download.clone();
+    #[cfg(target_os = "macos")]
+    if let Err(reason) = module().and_then(|live| update_refusal(&live).map_or(Ok(()), Err)) {
+        drop(state);
+        AUTO.store(false, Ordering::Relaxed);
+        return set(State::Failed(reason.into()));
+    }
     *state = State::Updating("Updating...");
     drop(state);
     let Some((url, size)) = download else {
@@ -444,6 +467,9 @@ fn rebuild() {
         Ok(live) => live,
         Err(err) => return set(State::Failed(err.into())),
     };
+    if let Some(reason) = update_refusal(&live) {
+        return set(State::Failed(reason.into()));
+    }
     // Loaded straight from the build output. Windows locks it, and cargo hard-links it to deps.
     let moved: Vec<(PathBuf, PathBuf)> = match fs::canonicalize(&live).ok() == fs::canonicalize(&output).ok() {
         true => [
@@ -510,7 +536,9 @@ fn rebuild() {
 }
 
 pub fn start() {
-    if let Ok(live) = module() {
+    if let Ok(live) = module()
+        && update_refusal(&live).is_none()
+    {
         let prefix = format!("{}.old-", live.file_name().unwrap_or_default().to_string_lossy());
         for entry in live
             .parent()
@@ -672,6 +700,37 @@ pub fn render(g: &Gpui) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_installs_are_distinct_from_external_build_libraries() {
+        assert!(bundle_library(Path::new(
+            "/tmp/Discord Phoenix.app/Contents/Frameworks/libequicord.dylib"
+        )));
+        assert!(!bundle_library(Path::new(
+            "/tmp/Equicord-2/target/release/libequicord.dylib"
+        )));
+        assert!(!bundle_library(Path::new("/tmp/application/target/libequicord.dylib")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_update_cannot_replace_a_bundle_library_or_its_symlink_alias() {
+        let root = std::env::temp_dir().join(format!("eq-updater-bundle-{}", std::process::id()));
+        let live = root.join("Discord.app/Contents/Frameworks/libequicord.dylib");
+        fs::create_dir_all(live.parent().unwrap()).unwrap();
+        fs::write(&live, b"original").unwrap();
+        let alias = root.join("external.dylib");
+        std::os::unix::fs::symlink(&live, &alias).unwrap();
+        for path in [&live, &alias] {
+            assert_eq!(
+                replace(path, b"changed").unwrap_err().kind(),
+                std::io::ErrorKind::Unsupported
+            );
+        }
+        assert_eq!(fs::read(&live).unwrap(), b"original");
+        assert_eq!(fs::read_dir(live.parent().unwrap()).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(windows)]
     #[link(name = "kernel32")]
