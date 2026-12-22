@@ -282,13 +282,22 @@ extern "C" fn mac_open_url_detour(platform: *const c_void, url_ptr: *const u8, u
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn platform_open_url_detour(this: *const c_void, url_ptr: *const u8, url_len: usize) -> *mut c_void {
+extern "C-unwind" fn platform_open_url_detour(
+    this: *const c_void,
+    url_ptr: *const u8,
+    url_len: usize,
+    arg3: usize,
+    arg4: usize,
+    arg5: usize,
+) -> *mut c_void {
     if should_block_url(url_ptr, url_len) {
         return std::ptr::null_mut();
     }
     let orig = PLATFORM_OPEN_URL_TRAMP.load(Ordering::Acquire);
-    let f: extern "C" fn(*const c_void, *const u8, usize) -> *mut c_void = unsafe { std::mem::transmute(orig) };
-    f(this, url_ptr, url_len)
+    // SAFETY: the installed trampoline takes the native URL opener's six register arguments and returns its pointer.
+    let f: extern "C-unwind" fn(*const c_void, *const u8, usize, usize, usize, usize) -> *mut c_void =
+        unsafe { std::mem::transmute(orig) };
+    f(this, url_ptr, url_len, arg3, arg4, arg5)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -605,6 +614,36 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn platform_url_hook_forwards_all_six_arguments_and_the_result() {
+        extern "C-unwind" fn original(
+            this: *const c_void,
+            url_ptr: *const u8,
+            url_len: usize,
+            arg3: usize,
+            arg4: usize,
+            arg5: usize,
+        ) -> *mut c_void {
+            Box::into_raw(Box::new([this as usize, url_ptr as usize, url_len, arg3, arg4, arg5])).cast()
+        }
+
+        let receiver = 1_u8;
+        let this = (&raw const receiver).cast();
+        let url = b"https://example.invalid/";
+        let saved = PLATFORM_OPEN_URL_TRAMP.swap(original as *const () as usize, Ordering::AcqRel);
+        let result = platform_open_url_detour(this, url.as_ptr(), url.len(), 0x3333, 0x4444, 0x5555);
+        PLATFORM_OPEN_URL_TRAMP.store(saved, Ordering::Release);
+
+        assert!(!result.is_null());
+        // SAFETY: the trampoline returns the boxed argument array, and this is its only owner.
+        let forwarded = unsafe { Box::from_raw(result.cast::<[usize; 6]>()) };
+        assert_eq!(
+            *forwarded,
+            [this as usize, url.as_ptr() as usize, url.len(), 0x3333, 0x4444, 0x5555]
+        );
+    }
 
     #[test]
     fn locates_the_arm64_hooks() {

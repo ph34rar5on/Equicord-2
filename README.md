@@ -71,6 +71,22 @@ It copies Phoenix to `~/Applications/Equicord Phoenix.app`, signs the copy and s
 
 The log is in `~/.local/share/equicord/equicord.log` on Linux and macOS.
 
+### macOS ARM64 URL-hook startup fix
+
+On Apple silicon, Phoenix 2.0.101989 could crash during startup on the `link-opener` thread with `EXC_BAD_ACCESS`. The native platform URL opener uses six register arguments, but the MiddleClickTweaks detour forwarded only three, dropping a context pointer passed in `x5`.
+
+The ARM64 platform detour now forwards all six arguments unchanged and preserves the returned pointer. Both the detour and its trampoline call use `extern "C-unwind"`. The separate Mac URL opener and the x86-64 hooks are unchanged.
+
+The native URL hook is installed even when MiddleClickTweaks is disabled, so disabling the plugin alone does not avoid the affected code.
+
+Run the argument and return-value regression test with:
+
+```shell
+cargo test -p equicord-loader platform_url_hook_forwards_all_six_arguments_and_the_result
+```
+
+The fix was tested live on macOS ARM64 with Phoenix 2.0.101989. This verifies the startup fix, not support for every plugin or platform.
+
 ## Contributing
 
 Start with [CONTRIBUTING.md](CONTRIBUTING.md). Run `just` to list the build, lint and test recipes.
