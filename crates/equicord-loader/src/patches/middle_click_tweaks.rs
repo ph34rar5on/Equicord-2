@@ -10,8 +10,15 @@ use super::locate::functions_referencing;
 use super::locate::x86_entry;
 use crate::api::settings_model;
 use crate::components::settings::tabs::cloud;
+use crate::utils::arguments;
 use crate::utils::hook::Hook;
 use crate::utils::image::Image;
+
+const PLATFORM_OPEN_URL_ARGUMENTS: usize = 8;
+
+#[cfg(target_arch = "aarch64")]
+type PlatformOpenUrl =
+    extern "C-unwind" fn(*const c_void, *const u8, usize, usize, usize, usize, usize, usize) -> *mut c_void;
 
 #[cfg(target_arch = "aarch64")]
 static MAC_OPEN_URL_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -96,6 +103,10 @@ pub fn locate_middle_click_tweaks(image: &Image) -> Result<MiddleClickTweaksTarg
             plat_hits.len()
         ));
     };
+    if image.arm64 {
+        arguments::forwards(image, platform_open_url, PLATFORM_OPEN_URL_ARGUMENTS)
+            .map_err(|refusal| refusal.describe("discord_desktop_platform::open_url"))?;
+    }
     Ok(MiddleClickTweaksTargets {
         mac_open_url,
         platform_open_url,
@@ -278,19 +289,32 @@ extern "C" fn mac_open_url_detour(platform: *const c_void, url_ptr: *const u8, u
 }
 
 #[cfg(target_arch = "aarch64")]
-extern "C" fn platform_open_url_detour(this: *const c_void, url_ptr: *const u8, url_len: usize) -> *mut c_void {
-    if should_block_url(url_ptr, url_len) {
+#[allow(clippy::too_many_arguments)]
+extern "C-unwind" fn platform_open_url_detour(
+    this: *const c_void,
+    url_ptr: *const u8,
+    url_len: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+) -> *mut c_void {
+    if std::panic::catch_unwind(|| should_block_url(url_ptr, url_len)).unwrap_or(false) {
         return std::ptr::null_mut();
     }
     let orig = PLATFORM_OPEN_URL_TRAMP.load(Ordering::Acquire);
-    let f: extern "C" fn(*const c_void, *const u8, usize) -> *mut c_void = unsafe { std::mem::transmute(orig) };
-    f(this, url_ptr, url_len)
+    // SAFETY: installation checks that the target reads no stack arguments and sets the trampoline before patching.
+    let f: PlatformOpenUrl = unsafe { std::mem::transmute(orig) };
+    f(this, url_ptr, url_len, a3, a4, a5, a6, a7)
 }
 
 #[cfg(target_arch = "aarch64")]
 pub fn install(image: &Image) -> String {
     match locate_middle_click_tweaks(image) {
         Ok(targets) => {
+            let platform_detour: PlatformOpenUrl = platform_open_url_detour;
+            // SAFETY: the semantically located MacPlatform entry uses the verified three-argument ABI.
             let ha = unsafe {
                 Hook::install(
                     targets.mac_open_url,
@@ -298,10 +322,11 @@ pub fn install(image: &Image) -> String {
                     &MAC_OPEN_URL_TRAMP,
                 )
             };
+            // SAFETY: the platform detour forwards all eight integer registers, and the target reads no stack arguments.
             let hb = unsafe {
                 Hook::install(
                     targets.platform_open_url,
-                    platform_open_url_detour as *const () as usize,
+                    platform_detour as *const () as usize,
                     &PLATFORM_OPEN_URL_TRAMP,
                 )
             };
@@ -544,6 +569,73 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn the_platform_detour_preserves_all_register_arguments_and_the_return_value() {
+        #[allow(clippy::too_many_arguments)]
+        extern "C-unwind" fn original(
+            this: *const c_void,
+            url_ptr: *const u8,
+            url_len: usize,
+            a3: usize,
+            a4: usize,
+            a5: usize,
+            a6: usize,
+            a7: usize,
+        ) -> *mut c_void {
+            // SAFETY: the test passes a writable seven-word array as this and keeps it alive through the call.
+            unsafe {
+                this.cast::<[usize; 7]>()
+                    .cast_mut()
+                    .write([url_ptr as usize, url_len, a3, a4, a5, a6, a7]);
+            }
+            url_ptr.cast_mut().cast()
+        }
+
+        let _home = settings_model::tests::Home::new("platform-url-forwarding");
+        let url = b"https://example.invalid/middle-click-test";
+        let mut observed = [0usize; 7];
+        let context = 0x1234usize;
+        let context_ptr = &context as *const usize as usize;
+        let original: PlatformOpenUrl = original;
+        let previous = PLATFORM_OPEN_URL_TRAMP.swap(original as *const () as usize, Ordering::AcqRel);
+        let result = platform_open_url_detour(
+            (&mut observed as *mut [usize; 7]).cast(),
+            url.as_ptr(),
+            url.len(),
+            0x33,
+            0x44,
+            context_ptr,
+            0x66,
+            0x77,
+        );
+        PLATFORM_OPEN_URL_TRAMP.store(previous, Ordering::Release);
+        assert_eq!(
+            observed,
+            [url.as_ptr() as usize, url.len(), 0x33, 0x44, context_ptr, 0x66, 0x77]
+        );
+        assert_eq!(result, url.as_ptr().cast_mut().cast());
+    }
+
+    #[test]
+    fn the_platform_forwarding_limit_refuses_a_stack_argument() {
+        // ASM: stp x29, x30, [sp, #-16]!; mov x29, sp; ldr x0, [x29, #16]; ldp x29, x30, [sp], #16; ret
+        let code: Vec<u8> = [0xa9bf_7bfdu32, 0x9100_03fd, 0xf940_0ba0, 0xa8c1_7bfd, 0xd65f_03c0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(
+            arguments::check(
+                &code,
+                0x1000,
+                PLATFORM_OPEN_URL_ARGUMENTS,
+                arguments::Abi::Arm64,
+                |_| false
+            ),
+            Err(arguments::Refusal::More { found: 9, forwarded: 8 })
+        );
+    }
 
     #[test]
     fn locates_the_arm64_hooks() {
