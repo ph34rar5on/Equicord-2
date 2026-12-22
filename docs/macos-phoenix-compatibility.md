@@ -71,17 +71,101 @@ just build
   cancellation-field discovery.
 - Windows PE and Linux ELF locator checks were not performed because their image
   variables were unset. No locator pins were updated.
-- Discord was not launched, injected into or modified. Passing offline locators
-  does not prove live calling-convention or layout safety.
+- The initial offline checks did not launch or modify Discord. The later live
+  retest below covers startup only, not full calling-convention or layout safety.
 
 The fallback recognizes the currently verified experiment names and wrapper
 shape. Future changes must be revalidated rather than handled by a guessed
 address, the first candidate, a skipped test or rewritten expected pins.
 
+## Live startup retest
+
+On 2026-12-22 (UTC), revision `0a84445` was tested against the same Phoenix
+2.0.101989 arm64 build using the generated Equicord app copy and fresh
+`EQUICORD_HOME` and `LIBDISCORD_DATA_DIR` directories.
+
+The earlier startup crashed on the `link-opener` thread with a null-pointer
+`EXC_BAD_ACCESS`. The platform URL opener consumes an argument in `x5`, while
+the old MiddleClickTweaks detour forwarded only three arguments. The revision
+above forwards all eight integer argument registers and rejects platform
+targets that require stack arguments. Native regression coverage checks the
+trailing context value and the original return value.
+
+The rebuilt loader was confirmed mapped into the app copy. Both
+MiddleClickTweaks URL hooks installed, the hook self-test passed, the settings
+section installed and the loader reported `366 loaded (6 active)`. The process
+passed a 60-second soak after plugin initialization and remained alive at the
+final check more than four minutes after launch. No crash report for that
+process was present, and the source Phoenix executable's hash was unchanged.
+
+The previous startup crash did not recur during this run. This is not a clean
+all-feature pass: the limitations below were still logged, and interactive URL
+opening, settings pages and notification delivery were not exercised.
+
+## Remaining macOS compatibility issues
+
+These are observations from that arm64 build and revision, not claims about
+every macOS build. Locator and hook diagnostics describe installation failures,
+not independently reproduced UI behavior. Addresses are omitted because they
+change with the build and ASLR.
+
+### Hook and layout failures
+
+- The context-menu textarea hook, `chat_bar`, `user_area` and `nickname_icons`
+  reported `call relay out of range`. Other context-menu paths installed.
+- BetterFolders reported a hook failure because the set target's function ends
+  inside the patched range. The toggle diagnostic alone showed no error.
+- Masked settings inputs were unavailable because the `FieldState` editor
+  entity was not located.
+
+### Missing locator targets
+
+- LimitlessScreenshare: `can_use_stream_quality` had zero matches.
+- StreamingCodecDisabler: `build_codec_offers` had zero matches.
+- VolumeBooster: `amplitude_to_perceptual_f32` was not found from `USER_VOLUME`.
+- BlockKrisp: `krispGlobalInit` had zero matches.
+- UnlockedAvatarZoom: `ImageCrop::new` was not found through
+  `image_crop.rs` column 25.
+- NoMosaic: neither host allocator was located.
+
+These features need validated targets and live follow-up. Do not replace a
+missing target with a guessed address or change pins to hide a refusal.
+
+### Explicit platform gaps
+
+- Equicord's desktop-notification integration reports
+  `no desktop notifications on arm64`. This does not establish whether
+  Phoenix's own native notifications work.
+- Surface-class background images require a Div layout closure currently
+  located only on Windows.
+- `expression_picker` reports that it is unavailable on this platform.
+- Streamer-mode integration explicitly does not support arm64.
+- Composer draft tracking is unavailable because the arm64 chat-bar hook
+  supplies no pane.
+
+### Update watching
+
+The generated app copy does not run inside a `phoenix-<version>` directory.
+Repatch therefore reported that Phoenix updates are not watched for that copy.
+After a source update, rebuild as needed and rerun the injector against the
+new native bundle rather than assuming the existing copy was updated.
+
+### Still unverified
+
+- Interactive settings navigation, scrolling, text input and plugin toggles.
+- Message reception, notification delivery and notification clicks.
+- Individual plugin behavior beyond startup. Only six plugins were active.
+- URL opening and MiddleClickTweaks blocking behavior after the ABI repair.
+- Settings persistence across a second modified-client launch and live
+  no-argument discovery.
+- The optional all-plugin smoke test, long sessions and broader crash freedom.
+- Intel macOS behavior and Windows/Linux compatibility for this change.
+
 ## Live verification procedure
 
-These steps have not been run for this change. Record their results separately
-from the offline checks above.
+Repeat this procedure for each new build. The retest above completed startup
+and soak checks only. Record the remaining manual checks separately from both
+that result and the offline checks.
 
 ### Prepare and launch
 
