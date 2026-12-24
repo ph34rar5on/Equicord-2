@@ -114,12 +114,15 @@ On 2026-12-24, commit `d9e2149b` was built, installed and toggled on Apple
 Silicon with Phoenix 2.0.102170. Phoenix loaded Equicord after switching from
 Electron, also after a full restart of Discord, with `hook: self-test ok` and
 `366 loaded (30 active)`. An older install had been put back by hand first.
-That commit still swapped the whole app folder. Trading the three files by hand
-kept notifications working in one run, but the installer that does it has not
-been run on a Mac. These steps have not been run either:
+That commit still swapped the whole app folder and lost notifications.
 
-1. Run `just inject`, toggle to Phoenix and confirm that its log says
-   `notification authorization` with status 2 and that a notification appears.
+Later that day, commit `d37d9108`, which keeps the folder, was installed on the
+same Mac with macOS 27.3.1. Phoenix logged `notification authorization` with
+status 2 and Equicord's test notification appeared. The app folder had been
+opened as the original before. These steps have not been run on a Mac yet:
+
+1. Run `just inject` on a Phoenix build that has never been opened and confirm
+   that notifications work.
 2. Run `just inject` over an older install that has only `Discord.orig` and
    `CodeResources.orig`, and confirm that it upgrades it.
 3. Run `just inject` again after a rebuild and confirm that the new library loads.
@@ -128,8 +131,7 @@ been run on a Mac. These steps have not been run either:
 5. Let Discord update Phoenix while it runs, and confirm that the next
    `phoenix-<version>` is patched.
 
-Also unverified: settings navigation and text input, notifications, individual
-plugins, opening links with MiddleClickTweaks on, long sessions and Intel Macs.
+Also unverified: settings navigation and text input, most individual plugins, opening links with MiddleClickTweaks on, long sessions and Intel Macs.
 
 For offline locator tests after an install, point `EQUICORD_TEST_MACHO` at the
 untouched executable under
