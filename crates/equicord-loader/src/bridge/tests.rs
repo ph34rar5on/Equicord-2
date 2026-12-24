@@ -7952,7 +7952,8 @@ fn batch8_tools_palette_themes_search_and_media_plugins() {
         &rig.render_ui("CommandPalette", "hotkey").unwrap(),
         "CommandPalette.hotkey",
     );
-    let shortcut = json!({ "key": "p", "ctrl": true, "shift": true, "alt": false, "meta": false });
+    let mac = cfg!(target_os = "macos");
+    let shortcut = json!({ "key": "p", "ctrl": !mac, "shift": true, "alt": false, "meta": mac });
     assert!(matches!(
         rig.before("equicord:keydown", &shortcut.to_string()),
         Some(Verdict::Drop)
