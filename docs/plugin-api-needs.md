@@ -61,6 +61,24 @@ Covers the 120 upstream plugins that have no webpack patches. Their ports match 
 - Verify live overlay rendering for snowfall, cursorBuddy and partyMode on Windows arm64, Linux arm64 and Intel Mac. Check cursor alignment, idle redraw and click-through.
 - Verify hideChatButtons on Linux and Windows arm64 in a running client. Both passed offline composer checks. Verify other native actions before suppressing the toggle.
 
+## Stubs that need a new API
+
+| Missing API | Stubs |
+| --- | --- |
+| Draw on or restyle channel, DM, server and folder rows | betterFolders, channelBadges, customFolderIcons, homeTyping, mutedServersActivityBadge, pinDms, typingIndicator, unreadBadgeCount |
+| Change name colors, mentions, timestamps and markdown inside a message | customTimestamps, customUserColors, fixCodeblockGap, ircColors, markdownTables, mentionAvatars, messageColors, replyTimestamp, revealAllSpoilers, roleColorEverywhere, shikiCodeblocks, wigglyText |
+| Replace avatars, banners and profile themes | bannersEverywhere, decor, fakeProfileThemes, noProfileThemes, userpfp, usrbg |
+| Add an attachment to the composer | clipUpload, fileUpload, quoter, remix, sekaiStickers |
+| Extend the voice panel, voice tiles and calls | callTimer, fullVcPfp, instantScreenshare, vcPanelSettings |
+| Record from the microphone, or transcribe audio | voiceMessages, voiceMessageTranscriber |
+| Extend reactions, their popout and the emoji and GIF pickers | gifCollections, moreQuickReactions, moreStickers, reactionTimestamps, whitelistedEmojis, whoReacted |
+| Read or open the Quick Switcher | frequentQuickSwitcher, friendTags, serverSearch |
+| Draw in the image viewer and media players | betterAudioPlayer, imageFilename, imageZoom, mediaPlaybackSpeed |
+| Drag and drop | dragFavoriteEmotes, dragify |
+| Read and set the reply target | quickReply |
+
+On macOS and arm64 a keydown listener that is not passive never runs, so commandPalette, keyboardNavigation and quickThemeSwitcher have no shortcuts there.
+
 ## Not ported
 
 Web or dev only: arRPC, devCompanion, elementHighlighter, screenRecorder (Equibop), userpluginInstaller, webpackTarball.

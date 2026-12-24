@@ -44,6 +44,12 @@ Two jobs can run at once. Input files are limited to 8 MiB. Each axis is limited
 
 ### Needs Tested
 
+- FriendCodes, CopyStatusUrls, WhosWatching and PetPet on macOS arm64
+  - FriendCodes: open the modal from the settings and the toolbox, create a code, copy its link and revoke all
+  - CopyStatusUrls: the submenu on a user with a stream and on one with activity buttons, and that Phoenix's presences carry the session id the button lookup needs
+  - WhosWatching: the eye button while you stream, its count when a viewer joins and leaves, the list on click, and that it goes away when the stream ends
+  - PetPet: `/petpet` with a user, a URL and an attachment, and the GIF arriving in the channel
+
 - NewPluginsManager
   - Check card descriptions, the NEW badge, required switches, settings and Back in Phoenix. Continue should save the reviewed plugins and settings.
 
