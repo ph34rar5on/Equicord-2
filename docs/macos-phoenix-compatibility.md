@@ -75,6 +75,21 @@ protections or grant new entitlements. Vendor-specific integrations may be
 unavailable, and local signing can require another login or permission prompt.
 Stored account data and keychain contents are not changed.
 
+### Krisp noise suppression
+
+Discord's voice engine (`libdiscord_media_core.dylib`) enables Krisp only when
+the host app still carries `Developer ID Application: Discord, Inc.
+(53Q6R32WPB)`. After an ad-hoc re-sign the engine logs `krisp: host not
+verified as signed by Discord, Krisp is not enabled` and noise suppression
+falls back to Standard. The `krisp_macos` patch restores it: the engine library
+imports `SecStaticCodeCheckValidity` through one non-lazy `__got` slot and
+calls it from a single host-check site, so, once dyld maps the library, the
+loader rebinds that slot to a detour returning `errSecSuccess`. The engine then
+reads the host as Discord-signed and loads Krisp. Nothing else in the library
+calls that symbol, and the app's own update-signature check lives in the host
+executable, not here, so it is untouched. This mirrors the Windows `krisp`
+shim and, like it, runs unconditionally rather than behind a plugin toggle.
+
 Repeat `just inject` to update the loader after rebuilding, with Phoenix
 closed. `just uninject` restores owned native builds under that launcher root,
 not Electron, and leaves an `equicord-disabled` marker to stop repatching.
@@ -131,7 +146,7 @@ opened as the original before. These steps have not been run on a Mac yet:
 5. Let Discord update Phoenix while it runs, and confirm that the next
    `phoenix-<version>` is patched.
 
-Also unverified: settings navigation and text input, most individual plugins, opening links with MiddleClickTweaks on, long sessions and Intel Macs.
+Also unverified: settings navigation and text input, most individual plugins, opening links with MiddleClickTweaks on, long sessions and Intel Macs. The `krisp_macos` host-check shim passes its locator test against the 2.0.102170 Apple-silicon voice-engine library, but Krisp has not yet been confirmed to turn on in a live call on a Mac.
 
 For offline locator tests after an install, point `EQUICORD_TEST_MACHO` at the
 untouched executable under

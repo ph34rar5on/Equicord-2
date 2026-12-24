@@ -375,6 +375,8 @@ fn on_attach() {
             timings.run(StartupStep::Notrack, || log(&plugins::notrack::install()));
             #[cfg(target_os = "macos")]
             timings.run(StartupStep::MacosAppkit, || log(&patches::macos_appkit::install()));
+            #[cfg(target_os = "macos")]
+            timings.run(StartupStep::MacosKrisp, || log(&patches::krisp_macos::install()));
             #[cfg(windows)]
             timings.run(StartupStep::WindowsPatches, || {
                 log(&patches::krisp::install());
@@ -443,6 +445,8 @@ enum StartupStep {
     Notrack,
     #[cfg(target_os = "macos")]
     MacosAppkit,
+    #[cfg(target_os = "macos")]
+    MacosKrisp,
     #[cfg(windows)]
     WindowsPatches,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -466,6 +470,8 @@ impl StartupStep {
             Self::Notrack => "notrack",
             #[cfg(target_os = "macos")]
             Self::MacosAppkit => "macos_appkit",
+            #[cfg(target_os = "macos")]
+            Self::MacosKrisp => "krisp_macos",
             #[cfg(windows)]
             Self::WindowsPatches => "windows_patches",
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

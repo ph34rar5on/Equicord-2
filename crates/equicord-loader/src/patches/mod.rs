@@ -30,6 +30,8 @@ pub mod gif_paste;
 pub mod global_shortcuts;
 #[cfg(windows)]
 pub mod krisp;
+#[cfg(any(target_os = "macos", test))]
+pub mod krisp_macos;
 pub mod limitless_screenshare;
 pub(crate) mod locate;
 #[cfg(target_os = "macos")]
