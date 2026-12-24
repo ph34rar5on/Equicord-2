@@ -255,6 +255,7 @@ fn locate_edits(image: &Image, text: usize) -> Result<Edits, String> {
 /// # Safety
 ///
 /// `pane` is the ChatPaneView and `cx` its Context the composer builder was called with, on the main thread.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
     let Some(fields) = FIELDS.get() else { return };
     if channel == 0 {
