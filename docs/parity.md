@@ -191,7 +191,7 @@ advancedPermissions, altKrispSwitch, alwaysExpandProfiles, alwaysExpandRoles, an
 | stickerBlocker | only scrubs stickers from live gateway messages, stickers in fetched message history still show; expression picker item cannot see the hovered sticker so it depends on a sticker id value (unclear) |
 | stickerPaste | sticker is not inserted into the chat box, it is staged invisibly and attached to the next sent message |
 | streaks | streak badge in messages has no day streak tooltip (row and icon nodes take none) |
-| streamerModeOnStream | streamer mode is not hooked on macOS |
+| streamerModeOnStream | needs a live check on Apple Silicon macOS |
 | superReactionTweaks | superReactByDefault does not set the picker default, it turns every reaction PUT into a super reaction; play limit strips burst from incoming reactions instead of skipping animations, so they show as normal reactions (unclear) |
 | supportHelper | debug info lacks the client version, release channel, build date, last crash reason and the activity sharing, link embeds, dev build and outdated checks; no contributor DM warning card, no unsupported install or outdated build guards on support messages, no update prompts; plugin list file upload not checked live |
 | talkInReverse | toggle starts enabled on every start, upstream starts disabled |

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
@@ -24,8 +25,15 @@ static SET: AtomicUsize = AtomicUsize::new(0);
 static CHANGED_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
 
-type Key = extern "C-unwind" fn(*mut [u64; 8], *mut c_void);
-type Get = extern "C-unwind" fn(*mut [u8; 32], u64, u64, *mut c_void);
+// Both are returned through a hidden pointer: the first argument on x86-64, x8 on arm64. Phoenix writes less than
+// the room given here.
+#[repr(C)]
+struct Account(MaybeUninit<[u64; 8]>);
+#[repr(C)]
+struct Record(MaybeUninit<[u8; 32]>);
+
+type Key = extern "C-unwind" fn(*mut c_void) -> Account;
+type Get = extern "C-unwind" fn(u64, u64, *mut c_void) -> Record;
 type Set = extern "C-unwind" fn(u64, u64, *mut c_void, *const u64);
 type Changed = extern "C-unwind" fn(u64, u64, u64, u64, *mut c_void);
 
@@ -59,9 +67,6 @@ fn common_callees(image: &Image, functions: &BTreeSet<usize>) -> BTreeSet<usize>
 }
 
 fn locate(image: &Image) -> Result<Found, String> {
-    if image.arm64 {
-        return Err("arm64 is not supported yet".to_owned());
-    }
     let type_users = functions_referencing(image, b"discord_desktop_app_api::platform::prefs::StreamerMode");
     let (to_json, setters, common, changed) = choose(
         functions_referencing(image, b"StreamerModeSettings"),
@@ -133,16 +138,26 @@ fn locate(image: &Image) -> Result<Found, String> {
         })
         .max_by_key(|&setter| (caller_functions(image, setter).len(), setter))
         .ok_or("no streamer mode setter takes the whole settings")?;
-    let key = common_callees(image, &caller_functions(image, set))
+    let mut key = common_callees(image, &caller_functions(image, set))
         .into_iter()
         .filter(|callee| image.callees(changed, Callees::CALLS).contains(callee))
         .collect::<Vec<_>>();
+    // The refresh every setter ends in asks for the account key as well.
+    let refreshes = |&callee: &usize| {
+        image
+            .callees(callee, Callees::CALLS)
+            .iter()
+            .any(|other| key.contains(other))
+    };
+    let refresh = key.iter().copied().filter(refreshes).collect::<Vec<_>>();
+    key.retain(|callee| !refresh.contains(callee));
     let [key] = key[..] else {
         return Err(format!("account key not unique ({} matches)", key.len()));
     };
+    let output = usize::from(!image.arm64);
     for (function, arguments, name) in [
-        (key, 2, "account key"),
-        (get, 4, "streamer mode getter"),
+        (key, 1 + output, "account key"),
+        (get, 3 + output, "streamer mode getter"),
         (set, 4, "streamer mode setter"),
         (changed, 5, "streamer mode change handler"),
     ] {
@@ -152,19 +167,23 @@ fn locate(image: &Image) -> Result<Found, String> {
 }
 
 fn account(app: *mut c_void) -> Option<(u64, u64)> {
-    let mut out = [0u64; 8];
-    // SAFETY: the account key helper writes an Option of the signed in account's two key words through the pointer.
-    let key: Key = unsafe { std::mem::transmute(KEY.load(Ordering::Acquire)) };
-    key(&mut out, app);
-    (out[0] as u8 != 0).then_some((out[1], out[2]))
+    // SAFETY: the account key helper returns an Option of the signed in account's two key words. The words are only
+    // set, and read, when the tag byte is.
+    unsafe {
+        let key: Key = std::mem::transmute(KEY.load(Ordering::Acquire));
+        let out = key(app);
+        let words = out.0.as_ptr().cast::<u64>();
+        (words.cast::<u8>().read() != 0).then(|| (words.add(1).read(), words.add(2).read()))
+    }
 }
 
 fn settings(app: *mut c_void, (a, b): (u64, u64)) -> u64 {
-    let mut out = [0u8; 32];
-    // SAFETY: the getter writes the pref record, its eight flag bytes four bytes in.
-    let get: Get = unsafe { std::mem::transmute(GET.load(Ordering::Acquire)) };
-    get(&mut out, a, b, app);
-    u64::from_le_bytes(out[4..12].try_into().unwrap_or_default())
+    // SAFETY: the getter returns the pref record, its eight flag bytes four bytes in.
+    unsafe {
+        let get: Get = std::mem::transmute(GET.load(Ordering::Acquire));
+        let out = get(a, b, app);
+        out.0.as_ptr().cast::<u8>().add(4).cast::<u64>().read_unaligned()
+    }
 }
 
 fn refresh(app: *mut c_void) {
@@ -234,9 +253,6 @@ mod tests {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
-            if image.arm64 {
-                continue;
-            }
             let found = super::locate(&image).unwrap_or_else(|error| panic!("{variable}: {error}"));
             let mut pins = crate::utils::pins::Pins::open(&image, "streamer_mode");
             pins.address("account_key", found.key);
