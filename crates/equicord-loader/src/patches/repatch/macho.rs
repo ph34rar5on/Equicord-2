@@ -524,6 +524,14 @@ fn verify(app: &Path) -> Result<(), String> {
     run(Command::new(CODESIGN).args(["--verify", "--deep", "--strict"]).arg(app)).map(drop)
 }
 
+// An ad-hoc signature also verifies, so an original has to chain to Apple as well.
+fn verify_vendor(app: &Path) -> Result<(), String> {
+    run(Command::new(CODESIGN)
+        .args(["--verify", "--deep", "--strict", "-R", "=anchor apple generic"])
+        .arg(app))
+    .map(drop)
+}
+
 fn copy_bundle(source: &Path, target: &Path) -> Result<(), String> {
     run(Command::new("/usr/bin/ditto").arg(source).arg(target)).map(drop)
 }
@@ -856,12 +864,12 @@ fn install_with(
 }
 
 pub fn patch(lib: &Path, exe: &Path) -> Result<Patched, String> {
-    install_with(lib, exe, sign_bundle, verify)
+    install_with(lib, exe, sign_bundle, verify_vendor)
 }
 
 #[allow(dead_code)]
 pub fn uninstall(exe: &Path) -> Result<bool, String> {
-    uninstall_with(exe, verify)
+    uninstall_with(exe, verify_vendor)
 }
 
 fn uninstall_with(exe: &Path, verify_original: impl Fn(&Path) -> Result<(), String>) -> Result<bool, String> {
