@@ -23,6 +23,61 @@ fn abs_jmp(target: usize) -> [u8; JMP_LEN] {
 
 #[cfg(any(test, target_arch = "aarch64"))]
 mod aarch64 {
+    use std::ops::Range;
+    #[cfg(target_arch = "aarch64")]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::utils::image::Image;
+
+    #[cfg(target_arch = "aarch64")]
+    pub const RELAY_LEN: usize = 16;
+    #[cfg(target_arch = "aarch64")]
+    const PAGE: usize = 0x4000;
+
+    // A `bl` reaches 128 MiB and the macOS image maps more than three times that, so memory outside it is out of
+    // reach of most calls. The linker leaves room for more load commands in front of the first section, and that
+    // room is mapped executable.
+    pub fn header_room(image: &Image) -> Option<Range<usize>> {
+        const MAGIC: usize = 0xFEED_FACF;
+        const HEADER: usize = 32;
+        const SEGMENT: usize = 0x19;
+        const SEGMENT_LEN: usize = 72;
+        const SECTION_LEN: usize = 80;
+        let word = |at: usize| image.read_uint(at, 4);
+        if word(image.base)? != MAGIC {
+            return None;
+        }
+        let mut at = image.base + HEADER;
+        let end = at + word(image.base + 20)?;
+        let mut first = None;
+        for _ in 0..word(image.base + 16)? {
+            let size = word(at + 4)?;
+            if size < 8 || at + size > end {
+                return None;
+            }
+            if word(at)? == SEGMENT && image.read(at + 8, 7)? == b"__TEXT\0" {
+                let sections = at + SEGMENT_LEN;
+                for section in (sections..at + size).step_by(SECTION_LEN) {
+                    let offset = word(section + 48)?;
+                    first = Some(first.map_or(offset, |first: usize| first.min(offset)));
+                }
+            }
+            at += size;
+        }
+        let first = image.base + first?;
+        (at == end && end < first).then_some(end..first)
+    }
+
+    // Relays keep off the page of the load commands, which other threads read, and never leave bytes in use.
+    #[cfg(target_arch = "aarch64")]
+    pub fn header_relay(image: &Image) -> Option<usize> {
+        static TAKEN: AtomicUsize = AtomicUsize::new(0);
+        let room = header_room(image)?;
+        let start = room.start.next_multiple_of(PAGE);
+        let relay = start + TAKEN.fetch_add(RELAY_LEN, Ordering::Relaxed);
+        (relay + RELAY_LEN <= room.end && image.read(relay, RELAY_LEN)?.iter().all(|&byte| byte == 0)).then_some(relay)
+    }
+
     // ldr x16, #8; br x16; <abs addr>
     pub fn abs_jmp(target: u64) -> [u32; 4] {
         [0x5800_0050, 0xD61F_0200, target as u32, (target >> 32) as u32]
@@ -405,11 +460,14 @@ pub fn replace_direct_call(
         if crate::utils::arm64::decode(word as u32, site) != crate::utils::arm64::Ins::Bl(original) {
             return Err("direct call changed".into());
         }
-        let relay = crate::utils::sys::alloc_exec_near(site, 16);
-        if relay == 0 {
-            return Err("call relay allocation failed".into());
-        }
-        let call = crate::utils::arm64::encode_b(site, relay).ok_or("call relay out of range")? | 0x8000_0000;
+        let near = crate::utils::sys::alloc_exec_near(site, aarch64::RELAY_LEN);
+        let reached = |relay| Some((relay, crate::utils::arm64::encode_b(site, relay)?));
+        let (relay, call) = (near != 0)
+            .then(|| reached(near))
+            .flatten()
+            .or_else(|| reached(aarch64::header_relay(image)?))
+            .ok_or("call relay out of range")?;
+        let call = call | 0x8000_0000;
         let jump: Vec<u8> = aarch64::abs_jmp(detour as u64)
             .iter()
             .flat_map(|w| w.to_le_bytes())
@@ -427,8 +485,42 @@ pub fn replace_direct_call(
 
 #[cfg(test)]
 mod tests {
-    use super::aarch64::{abs_jmp, branch_into, relocate};
+    use super::aarch64::{abs_jmp, branch_into, header_room, relocate};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn the_macos_image_has_unused_room_before_its_code() {
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
+            return;
+        };
+        let room = header_room(&image).expect("room behind the load commands");
+        assert!(image.function_start(room.end).is_none_or(|start| start >= room.end));
+        assert!(
+            image
+                .read(room.start, room.len())
+                .unwrap()
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        assert!(room.end - room.start.next_multiple_of(0x4000) >= 64 * 16);
+    }
+
+    #[test]
+    fn a_header_without_room_or_with_a_cut_command_gives_none() {
+        use crate::utils::image::Image;
+        let room = |ncmds: u32, offset: u32| {
+            let mut memory = vec![0u32; 0x100];
+            memory[..6].copy_from_slice(&[0xFEED_FACF, 0, 0, 0, ncmds, 152]);
+            memory[8..10].copy_from_slice(&[0x19, 152]);
+            memory[10..12].copy_from_slice(&[u32::from_le_bytes(*b"__TE"), u32::from_le_bytes(*b"XT\0\0")]);
+            memory[8 + 18 + 12] = offset;
+            let image = Image::new(memory.as_ptr() as usize, 0x400);
+            header_room(&image).map(|room| (room.start - image.base, room.end - image.base))
+        };
+        assert_eq!(room(1, 0x200), Some((184, 0x200)));
+        assert_eq!(room(1, 184), None);
+        assert_eq!(room(2, 0x200), None);
+    }
 
     #[cfg(target_arch = "aarch64")]
     #[test]
