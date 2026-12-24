@@ -112,9 +112,13 @@ static OWNED_RIGHT_CLICK_CALLBACK: CallbackVtable = CallbackVtable {
 };
 static MIDDLE_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<4> as *const c_void);
 static RELEASE_CALLBACK: CallbackVtable = CallbackVtable::new(on_release as *const c_void);
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+type WindowClick = fn(&'static str, *mut c_void, *mut c_void);
 static ANY_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_button_event::<ANY_BUTTON> as *const c_void);
 const ANY_BUTTON: u8 = u8::MAX;
 static LEFT_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_left_click_event as *const c_void);
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+static WINDOW_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_window_click_event as *const c_void);
 static OWNED_LEFT_CLICK_CALLBACK: CallbackVtable = CallbackVtable {
     drop: drop_owned_arg,
     ..LEFT_CLICK_CALLBACK
@@ -355,6 +359,30 @@ unsafe extern "C-unwind" fn on_left_click_event(
         )
     };
     handler(arg, app);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C-unwind" fn on_window_click_event(
+    listener: *const [usize; 3],
+    event: *const [f32; 2],
+    phase: u8,
+    hitbox: *const u8,
+    window: *mut c_void,
+    app: *mut c_void,
+) {
+    // SAFETY: gpui passes the MouseDownEvent and the Hitbox of the listening element.
+    if !unsafe { is_left_press_inside(event, phase, hitbox) } {
+        return;
+    }
+    // SAFETY: `attach_window_click` stores `[handler_fn, arg_ptr, arg_len]` with a static arg.
+    let (handler, arg) = unsafe {
+        let [handler, ptr, len] = *listener;
+        (
+            transmute::<usize, WindowClick>(handler),
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr as *const u8, len)),
+        )
+    };
+    handler(arg, window, app);
 }
 
 unsafe extern "C-unwind" fn on_id_click_event<const MESSAGE: bool>(
@@ -1395,6 +1423,16 @@ impl Gpui {
             div,
             || [handler as usize, arg.as_ptr() as usize, arg.len()],
             &LEFT_CLICK_CALLBACK,
+        )
+    }
+
+    /// `attach_left_click` for a handler that also needs the clicked window.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn attach_window_click(&self, div: Div, arg: &'static str, handler: WindowClick) -> Div {
+        self.attach_mouse_up(
+            div,
+            || [handler as usize, arg.as_ptr() as usize, arg.len()],
+            &WINDOW_CLICK_CALLBACK,
         )
     }
 

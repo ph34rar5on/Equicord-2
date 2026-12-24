@@ -126,6 +126,8 @@ enum HostedContent {
     ))]
     Nickname(Vec<crate::plugin_api::nickname_icons::Icon>),
     Popover(Vec<ExtensionEntry>, RowIds),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Drawn(fn(&Gpui) -> gpui::Div),
 }
 
 #[repr(C)]
@@ -231,6 +233,11 @@ unsafe extern "C-unwind" fn eq_accessory_render(
             g.into_any(popover_bar(&g, entries, *row), out.cast());
             return out;
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        HostedContent::Drawn(draw) => {
+            g.into_any(draw(&g), out.cast());
+            return out;
+        }
         HostedContent::Decorations(decorations) => {
             g.into_any(render_header_decorations(&g, decorations), out.cast());
             return out;
@@ -331,6 +338,12 @@ impl PreparedView {
 ))]
 pub(crate) fn append_nickname_icons(node: usize, icons: Vec<crate::plugin_api::nickname_icons::Icon>) -> usize {
     append_view(node, HostedContent::Nickname(icons))
+}
+
+/// Appends what `draw` returns to a Leyline box, drawn each time the box is.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn append_drawn(node: usize, draw: fn(&Gpui) -> gpui::Div) -> usize {
+    append_view(node, HostedContent::Drawn(draw))
 }
 
 pub(crate) fn append_icon(node: usize, path: &'static str, size: f32, color: [f32; 4]) -> usize {

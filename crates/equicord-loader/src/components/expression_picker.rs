@@ -1054,28 +1054,18 @@ unsafe extern "C-unwind" fn render_root(
     unsafe { in_picker(window, context, || original(out, view, input, window, context)) }
 }
 
-/// The navigation with the plugin's tab at its end, in place of the Div `row` holds.
-///
-/// # Safety
-/// `row` is the completed navigation a native conversion is about to consume.
-unsafe fn add_tab(row: *mut Div) -> Option<Div> {
-    trace_picker(2, "navigation");
-    let extension = (IN_PICKER.get() && gpui::is_ready())
-        .then(|| extensions::visible_for_slot(SLOT).into_iter().next())
-        .flatten();
-    let entry = extension?;
-    let label = entry.meta["label"].as_str().unwrap_or("Favorite Anything");
-    // SAFETY: this conversion consumes the caller's completed navigation Div.
-    let parent = unsafe { row.read() };
-    let g = Gpui;
-    let active = ACTIVE.load(Relaxed);
+fn tab_label() -> Option<String> {
+    let entry = extensions::visible_for_slot(SLOT).into_iter().next()?;
+    Some(entry.meta["label"].as_str().unwrap_or("Favorite Anything").to_owned())
+}
+
+fn tab(g: &Gpui, label: &str, active: bool, app: *mut c_void) -> Div {
     let (fallback_ink, overlay) = if crate::api::styles::host_light_mode() {
         ([0.0, 0.0, 0.18, 1.0], 0.0)
     } else {
         ([0.628, 0.64, 0.88, 1.0], 1.0)
     };
-    let (_, app) = RENDER_CONTEXT.get();
-    // SAFETY: the picker root supplies the app for this native render.
+    // SAFETY: the app is null or the one of the render under way.
     let ink = unsafe { super::theme_engine::active_token(app, "text-default") }.unwrap_or(fallback_ink);
     let tab = g.style(g.flex(g.div()), |s| {
         s.px::<4>(s.layout.corner_radii, 8.0);
@@ -1098,7 +1088,23 @@ unsafe fn add_tab(row: *mut Div) -> Option<Div> {
     let label = g.style(g.text(label, 14.0, 600.0, ink), |s| {
         s.px::<1>(s.layout.line_height, 18.0);
     });
-    let tab = g.child(tab, label);
+    g.child(tab, label)
+}
+
+/// The navigation with the plugin's tab at its end, in place of the Div `row` holds.
+///
+/// # Safety
+/// `row` is the completed navigation a native conversion is about to consume.
+unsafe fn add_tab(row: *mut Div) -> Option<Div> {
+    trace_picker(2, "navigation");
+    if !IN_PICKER.get() || !gpui::is_ready() {
+        return None;
+    }
+    let label = tab_label()?;
+    // SAFETY: this conversion consumes the caller's completed navigation Div.
+    let parent = unsafe { row.read() };
+    let g = Gpui;
+    let tab = tab(&g, &label, ACTIVE.load(Relaxed), RENDER_CONTEXT.get().1);
     Some(g.child(
         parent,
         g.attach_left_click(tab, OPEN, |action, app| {

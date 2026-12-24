@@ -8,7 +8,7 @@ use crate::utils::{
     arm64::{self, Ins},
     flow::{self, Holder, Value},
     image::{Callees, Slots},
-    ops::{Op, Target},
+    ops::{Cond, Op, Target},
 };
 
 const ANY_ELEMENT: i64 = 32;
@@ -290,20 +290,117 @@ pub(super) fn locate(image: &Image) -> Result<Routes, String> {
     })
 }
 
+/// The emoji view, which draws its own navigation in Leyline.
+struct EmojiView {
+    /// The call that fills the tab row, and the function it calls.
+    row: (usize, usize),
+    /// The picker's own number for its GIF tab.
+    gifs: u64,
+}
+
+/// The number the picker compares its tab with before it names the GIF panel.
+fn gif_tab(image: &Image) -> Result<u64, String> {
+    let label = references(image, b"gif-picker-tab-panel");
+    let numbers: BTreeSet<_> = label
+        .into_iter()
+        .filter_map(|site| {
+            let (start, end) = image.function_bounds(site)?;
+            let mut nearest = None;
+            flow::walk::<()>(image, start, end, |insn, state| {
+                if let Op::Branch(target) = insn.op
+                    && target <= site
+                    && let Some(test) = state.test(insn)
+                    && test.cond == Cond::Equal
+                    && let Value::Constant(number) = test.rhs
+                {
+                    nearest = nearest.max(Some((target, number)));
+                }
+                ControlFlow::Continue(())
+            });
+            nearest.map(|(_, number)| number)
+        })
+        .collect();
+    one(numbers.into_iter(), "GIF tab number unavailable")
+}
+
+/// Whether `click` updates the weak entity 16 bytes into its capture, with the window and app it was given.
+fn updates_captured_view(image: &Image, click: usize) -> bool {
+    let Some((start, end)) = image.function_bounds(click) else {
+        return false;
+    };
+    flow::walk(image, start, end, |insn, state| {
+        if !matches!(insn.op, Op::Call(_)) {
+            return ControlFlow::Continue(());
+        }
+        ControlFlow::Break(
+            state.argument(0)
+                == Value::Offset {
+                    from: Holder::Argument(0),
+                    offset: 16,
+                }
+                && state.argument(1) == Value::Argument(2)
+                && state.argument(2) == Value::Argument(3),
+        )
+    })
+    .unwrap_or(false)
+}
+
+fn locate_emoji_view(image: &Image, routes: &Routes) -> Result<EmojiView, String> {
+    let functions = |marker: &[u8]| {
+        references(image, marker)
+            .into_iter()
+            .filter_map(|site| image.function_start(site))
+            .collect::<BTreeSet<_>>()
+    };
+    let nav = one(
+        (&functions(b"expression-picker-nav") & &functions(b"picker-tabsexpression-picker-tabs")).into_iter(),
+        "emoji view navigation unavailable",
+    )?;
+    let (start, end) = image
+        .function_bounds(nav)
+        .ok_or("emoji view navigation bounds missing")?;
+    let mut rows = BTreeSet::new();
+    flow::walk::<()>(image, start, end, |insn, state| {
+        if let Op::Call(_) = insn.op
+            && let Value::Returned(Some(row)) = state.argument(1)
+        {
+            rows.insert(row);
+        }
+        ControlFlow::Continue(())
+    });
+    let row = one(
+        calls(image, nav)
+            .into_iter()
+            .filter(|(_, target)| rows.contains(target)),
+        "emoji view tab row unavailable",
+    )?;
+    arguments::forwards(image, row.1, 2).map_err(|err| err.describe("emoji view tab row"))?;
+    if !updates_captured_view(image, routes.stock_click) {
+        return Err("expression tab click does not update its captured view".into());
+    }
+    Ok(EmojiView {
+        row,
+        gifs: gif_tab(image)?,
+    })
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(super) use hooks::install;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hooks {
     use std::{
+        cell::Cell,
         ffi::c_void,
         sync::{OnceLock, atomic::Ordering::Relaxed},
     };
 
     use super::super::{
-        COMPACT_CLICK, COMPACT_GRID_WIDTH, Div, GRID_WIDTH, Hook, Image, READY, Routes, STOCK_CLICK, TRACE_PICKER,
-        add_tab, in_picker, on_compact_click, on_stock_click, panel_content, replace_direct_call, trace_picker,
+        ACTIVE, COMPACT_CLICK, COMPACT_GRID_WIDTH, Div, GRID_WIDTH, Gpui, HOVERED, Hook, Image, OPEN, READY, Routes,
+        SLOT, STOCK_CLICK, StockClick, TRACE_PICKER, add_tab, extensions, gpui, in_picker, on_click, on_compact_click,
+        on_stock_click, panel_content, redraw_on_app, replace_direct_call, tab, tab_label, trace_picker,
     };
+    use crate::plugin_api::message_decorations;
 
     /// GPUI's AnyElement. It and a Div are over 16 bytes, so both are returned through x8 as in the native code.
     #[repr(C)]
@@ -312,12 +409,36 @@ mod hooks {
     type Root = unsafe extern "C-unwind" fn(usize, usize, *mut c_void, *const *mut c_void) -> AnyElement;
     type Tabs = unsafe extern "C-unwind" fn(*mut Div) -> AnyElement;
     type Panel = unsafe extern "C-unwind" fn(*mut Div, *mut [u64; 4]) -> Div;
+    type EmojiRow = unsafe extern "C-unwind" fn(usize, *const c_void) -> usize;
 
     static ROOT: OnceLock<Root> = OnceLock::new();
     static TABS: OnceLock<Tabs> = OnceLock::new();
     static COMPACT_TABS: OnceLock<Tabs> = OnceLock::new();
     static PANEL: OnceLock<Panel> = OnceLock::new();
     static COMPACT_PANEL: OnceLock<Panel> = OnceLock::new();
+    static EMOJI_ROW: OnceLock<EmojiRow> = OnceLock::new();
+    static GIF_TAB: OnceLock<u64> = OnceLock::new();
+
+    thread_local! {
+        /// The context the picker was last drawn in. Its view owns the emoji view, so it is alive while a tab in
+        /// there is drawn or clicked.
+        static PICKER: Cell<Option<PickerContext>> = const { Cell::new(None) };
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct PickerContext {
+        app: *mut c_void,
+        view: [usize; 4],
+    }
+
+    /// What the picker's own tab click captures.
+    #[repr(C)]
+    struct TabCapture {
+        tab: u64,
+        index: u64,
+        view: [usize; 4],
+    }
 
     unsafe extern "C-unwind" fn render_root(
         view: usize,
@@ -326,6 +447,8 @@ mod hooks {
         context: *const *mut c_void,
     ) -> AnyElement {
         let original = ROOT.get().expect("expression root installed before use");
+        // SAFETY: a GPUI context is its app followed by the weak entity of the view being rendered.
+        PICKER.set(Some(unsafe { context.cast::<PickerContext>().read() }));
         // SAFETY: the native arguments are forwarded unchanged.
         unsafe { in_picker(window, context, || original(view, input, window, context)) }
     }
@@ -369,6 +492,51 @@ mod hooks {
             let mut content = panel_content(child, COMPACT_GRID_WIDTH);
             original(parent, content.as_mut().map_or(child, std::ptr::from_mut))
         }
+    }
+
+    unsafe extern "C-unwind" fn render_emoji_tabs(row: usize, tabs: *const c_void) -> usize {
+        trace_picker(16, "emoji navigation");
+        let original = EMOJI_ROW.get().expect("emoji view tab row installed before use");
+        // SAFETY: the native arguments are forwarded unchanged.
+        let row = unsafe { original(row, tabs) };
+        if !READY.load(Relaxed) || !extensions::has_visible_slot(SLOT) || !gpui::is_ready() {
+            return row;
+        }
+        // The emoji view only shows once the plugin's tab has been left.
+        ACTIVE.store(false, Relaxed);
+        message_decorations::append_drawn(row, emoji_tab)
+    }
+
+    fn emoji_tab(g: &Gpui) -> Div {
+        let label = tab_label().unwrap_or_default();
+        let app = PICKER.get().map_or(std::ptr::null_mut(), |context| context.app);
+        g.attach_window_click(tab(g, &label, false, app), OPEN, open_from_emoji)
+    }
+
+    /// Opens the plugin's tab over the GIF tab, since the emoji view has no panel to put it in.
+    fn open_from_emoji(action: &'static str, window: *mut c_void, app: *mut c_void) {
+        let (Some(PickerContext { view, .. }), Some(&gifs)) = (PICKER.get(), GIF_TAB.get()) else {
+            return;
+        };
+        let capture = TabCapture {
+            tab: gifs,
+            index: 0,
+            view,
+        };
+        let event = [0usize; 16];
+        HOVERED.store(0, Relaxed);
+        // SAFETY: locate matched the handler to this capture. It only borrows it, and does not read the event.
+        unsafe {
+            let select = std::mem::transmute::<usize, StockClick>(STOCK_CLICK.load(Relaxed));
+            select(
+                &raw const capture as usize,
+                event.as_ptr() as usize,
+                window as usize,
+                app,
+            );
+        }
+        on_click(action);
+        redraw_on_app(app);
     }
 
     /// Points the call at `site` to `detour`, once the function it called is kept in `original`.
@@ -419,6 +587,18 @@ mod hooks {
                 &COMPACT_CLICK,
             )?;
         }
+        match super::locate_emoji_view(image, &routes) {
+            Ok(emoji) => {
+                let _ = GIF_TAB.set(emoji.gifs);
+                // SAFETY: locate matched the row to a function of two words that returns one.
+                unsafe { replace(image, emoji.row, render_emoji_tabs as *const (), &EMOJI_ROW)? };
+                crate::log(&format!(
+                    "expression_picker: emoji view tabs at {:#x}",
+                    emoji.row.0 - image.base
+                ));
+            }
+            Err(error) => crate::log(&format!("expression_picker: no plugin tab in the emoji view: {error}")),
+        }
         TRACE_PICKER.store(std::env::var_os("EQUICORD_TRACE_PICKER").is_some(), Relaxed);
         READY.store(true, Relaxed);
         Ok(routes)
@@ -442,4 +622,7 @@ fn locates_the_picker_on_apple_silicon() {
     pins.address("compact_tabs", routes.compact_tabs.0);
     pins.address("compact_panel", routes.compact_panel.0);
     pins.address("compact_click", routes.compact_click);
+    let emoji = locate_emoji_view(&image, &routes).expect("emoji view");
+    pins.address("emoji_row", emoji.row.0);
+    assert_eq!(emoji.gifs, 3);
 }
