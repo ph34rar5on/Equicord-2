@@ -2,7 +2,6 @@
 // names it in install-state/phoenix.toml. That folder starts without Equicord, so it is patched
 // while this one still runs, before Phoenix restarts into it.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,7 +26,6 @@ use pe::patch;
 
 const POLL: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(60);
-const RECORD_MAX: u64 = 4 << 10;
 
 pub enum Patched {
     Now,
@@ -74,33 +72,23 @@ pub fn start(lib: Result<PathBuf, &'static str>) -> String {
     watched
 }
 
-fn read_bounded(path: &Path, max: u64) -> Result<String, String> {
-    let mut text = String::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(max + 1).read_to_string(&mut text))
-        .map_err(|err| format!("could not read {}: {err}", path.display()))?;
-    if text.len() as u64 > max {
-        return Err(format!("{} is larger than {max} bytes", path.display()));
+fn repatch(root: &Path, running: &Path, _record: &Path, lib: &Path) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    let _lock = packaging::lock_launcher(root)?;
+    if root
+        .join(packaging::DISABLED)
+        .try_exists()
+        .map_err(|err| err.to_string())?
+    {
+        return Ok(None);
     }
-    Ok(text)
-}
-
-fn repatch(root: &Path, running: &Path, record: &Path, lib: &Path) -> Result<Option<String>, String> {
-    let text = read_bounded(record, RECORD_MAX)?;
-    let next = text
-        .lines()
-        .find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            (key.trim() == "next").then(|| value.trim().trim_matches('"').to_owned())
-        })
-        .ok_or_else(|| format!("{} names no next version", record.display()))?;
-    if next.is_empty() || !next.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return Err(format!("{} names an unexpected version {next:?}", record.display()));
-    }
-    let dir = root.join(format!("phoenix-{next}"));
+    let dir = packaging::selected_build(root)?;
     if dir == running {
         return Ok(None);
     }
+    #[cfg(target_os = "macos")]
+    let exe = packaging::native_bundle_executable(&dir)?;
+    #[cfg(not(target_os = "macos"))]
     let exe = packaging::runtime_executable(&dir).map_err(|err| err.to_string())?;
     if !exe.is_file() {
         return Err(format!("{} is missing", exe.display()));
@@ -151,16 +139,29 @@ mod tests {
     }
 
     #[test]
+    fn uninstalling_disables_repatch_before_any_next_version_is_read() {
+        let root = root_with("disabled", "not a version record");
+        std::fs::write(root.join(packaging::DISABLED), b"disabled").unwrap();
+        assert_eq!(
+            repatch(
+                &root,
+                &root.join("phoenix-2.0.1"),
+                &root.join("install-state/phoenix.toml"),
+                &root.join("lib")
+            ),
+            Ok(None)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_next_version_that_is_not_a_version_is_refused() {
         let root = root_with("traversal", "next = \"../../elsewhere\"\n");
         let record = root.join("install-state/phoenix.toml");
         let outcome = repatch(&root, &root.join("phoenix-2.0.1"), &record, &root.join("lib"));
         assert_eq!(
             outcome,
-            Err(format!(
-                "{} names an unexpected version \"../../elsewhere\"",
-                record.display()
-            ))
+            Err(format!("{} names an unexpected version", record.display()))
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

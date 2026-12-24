@@ -20,7 +20,7 @@ Addresses move with every Phoenix build. Nothing in the loader is a fixed addres
 | Path | What it is |
 |---|---|
 | `crates/equicord-loader` | The mod. A `cdylib` named `equicord` (`equicord.dll`, `libequicord.so`, `libequicord.dylib`) that runs inside the Discord process. |
-| `crates/equicord-inject` | The launcher and installer. Starts Phoenix with the library, or installs it on Windows. |
+| `crates/equicord-inject` | The launcher and installer. Starts Phoenix with the library, or installs it on Windows and macOS. |
 | `crates/discord-types` | Discord's own types and values (ids, enums, routes, gateway names), named after Phoenix's. It depends on nothing in the workspace, so the loader, the tools and the tests can all use it. |
 | `plugins/` | The built-in plugins in TypeScript, and `bundle.ts`, which bundles them into `dist/plugins`. `plugins/shared/` holds helpers for the built-in plugins. It has no `index.ts` of its own (`bundle.ts` only takes `plugins/<name>/index.ts`) and is bundled into each plugin that imports it. `plugins/shared/discord/` is the one home for Discord's values and payload types, and fills in the gateway and REST typings of `equicord.d.ts`. |
 | `tools/equicord-devkit` | A workbench for finding things in a Phoenix binary, as a GUI and as an MCP server. Its own workspace. |
@@ -35,9 +35,21 @@ The two tools are separate workspaces on purpose. Their GUI, download and TLS de
 
 - **Windows.** Without arguments it starts `Discord.exe` suspended, queues a `LoadLibraryW` of `equicord.dll` on the main thread with `QueueUserAPC` and resumes it. With `--install` it copies the loader next to `Discord.exe` as `version.dll` and sets one bit in the load flags of `Discord.exe`, without which Windows would not load a `version.dll` from the app folder. The old value is kept in `equicord-loadcfg.bak` and `--uninstall` puts it back. `--install` also asks whether to apply the Equicord name and icon, no by default, and a yes can swap in another name and image, kept in `equicord-branding.txt` and `equicord-branding.ico`. `--name` and `--icon` (or `--image`) answer those questions up front. The original resources are kept in `equicord-branding.bak`, and the loader only brands the window and taskbar when that file is there. `proxy.rs` makes the loader a working `version.dll`: it exports every function of the real one and forwards each call to System32. A named mutex per process keeps a second copy of the loader idle.
 - **Linux.** `LD_PRELOAD`. The library's constructor attaches only when the executable is named `discord-phoenix` or `DiscordDevelopment`, or is the `runtime_executable` of the `discord-packaging.json` next to it, so helper processes and everything else that inherits the variable are left alone. `scripts/check-linux-loader.sh` checks the names. `--name` and `--icon` write a desktop entry for the app id Phoenix uses, `com.discord.libdiscord`, and a launch without them puts back the entry that was there.
-- **macOS.** The shipped app uses the hardened runtime, which ignores `DYLD_INSERT_LIBRARIES`. The injector copies the app to `~/Applications/Equicord Phoenix.app`, writes the variable into the copy's `Info.plist`, signs the copy ad hoc and starts it. `--name` and `--icon` name the copy and set its icon, and a launch without them makes the default copy again. Phoenix can start itself a second time with its allocator settings, so the constructor skips the first image and attaches in the one that stays.
+- **macOS.** With `--install`, the injector reads the normal launcher's selected Phoenix version and packaging metadata. It prepares a staged native bundle with an `LC_LOAD_DYLIB` for `Contents/Frameworks/libequicord.dylib`, signs and verifies it, then atomically exchanges it with the installed native bundle. The original full bundle and ownership record are kept beside it for `--uninstall`. The launcher, Electron, app identity and client-selection preference are unchanged. Without an install flag, the injector keeps its standalone-copy launch path at `~/Applications/Equicord Phoenix.app`, using `DYLD_INSERT_LIBRARIES` in that copy's plist because the shipped app's hardened runtime ignores the variable. `--name` and `--icon` name that copy and set its icon, a launch without them makes the default copy again, and `--install` refuses them. Phoenix can start itself a second time with allocator settings, so the constructor skips the first image and attaches in the one that stays. The installed load command survives that re-exec without an environment preload.
 
 Stable, PTB and Canary switched to Phoenix run from a `phoenix-<version>` folder, and an update goes into a new one that is named in `install-state/phoenix.toml`. `patches/repatch/` watches that file and patches the new folder the way the Equilotl installer does, before Phoenix restarts into it.
+
+On macOS, initial installation and repatching share the staged-bundle backend.
+Launcher-wide and per-bundle locks serialize installation and removal.
+Uninstall sets an `equicord-disabled` marker in the launcher data directory
+before restoring owned native builds, so a watcher cannot immediately reinstall
+them. Explicit installation re-enables repatching. The one-second polling
+watcher cannot guarantee interception of every update or immediate restart,
+and does not run while Phoenix is closed.
+
+Equicord's in-app updater can still check for updates, but cannot overwrite a
+bundle-installed macOS dylib without invalidating its signature and ownership
+record. Those installations must be updated with the installer while closed.
 
 ## What happens at attach
 

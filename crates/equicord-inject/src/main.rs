@@ -15,6 +15,10 @@ fn main() {
 
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     let brand = brand::Brand::from_args(&mut args).unwrap_or_else(|err| fail(err));
+    #[cfg(target_os = "macos")]
+    if macos::command(&args, brand.is_some()) {
+        return;
+    }
     let mut args = args.into_iter().map(PathBuf::from).peekable();
     let lib = library(
         args.next_if(|p| p.extension().is_some_and(|e| e == "so" || e == "dylib")),
@@ -211,6 +215,19 @@ mod packaging;
 mod bundle;
 
 mod brand;
+
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "macos")]
+#[path = "../../equicord-loader/src/patches/repatch/macho.rs"]
+mod macho;
+
+#[cfg(target_os = "macos")]
+enum Patched {
+    Now,
+    Already,
+}
 
 #[cfg(windows)]
 mod branding;

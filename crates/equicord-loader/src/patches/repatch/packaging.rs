@@ -6,7 +6,26 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 pub const PACKAGING: &str = "discord-packaging.json";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const DISABLED: &str = "equicord-disabled";
 const PACKAGING_MAX_BYTES: u64 = 1 << 20;
+
+#[cfg(target_os = "macos")]
+pub struct LauncherLock(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for LauncherLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn lock_launcher(root: &Path) -> Result<LauncherLock, String> {
+    let path = root.join(".equicord-install-lock");
+    std::fs::create_dir(&path).map_err(|err| format!("could not lock launcher directory {}: {err}", root.display()))?;
+    Ok(LauncherLock(path))
+}
 
 #[derive(Debug)]
 pub enum PackagingError {
@@ -70,9 +89,91 @@ pub fn runtime_executable(build: &Path) -> Result<PathBuf, PackagingError> {
     Ok(build.join(relative))
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn selected_build(root: &Path) -> Result<PathBuf, String> {
+    let record = root.join("install-state/phoenix.toml");
+    let mut text = String::new();
+    std::fs::File::open(&record)
+        .and_then(|file| file.take(4097).read_to_string(&mut text))
+        .map_err(|err| format!("could not read {}: {err}", record.display()))?;
+    if text.len() > 4096 {
+        return Err(format!("{} is larger than 4096 bytes", record.display()));
+    }
+    let mut versions = text.lines().filter_map(|line| {
+        let line = line.split('#').next()?;
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "next").then_some(value.trim())
+    });
+    let version = versions
+        .next()
+        .ok_or_else(|| format!("{} names no next version", record.display()))?;
+    let version = version.strip_prefix('"').and_then(|value| value.strip_suffix('"'));
+    let Some(version) = version.filter(|value| {
+        !value.is_empty()
+            && value.split('.').all(|part| {
+                !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()) && part.parse::<u32>().is_ok()
+            })
+    }) else {
+        return Err(format!("{} names an unexpected version", record.display()));
+    };
+    if versions.next().is_some() {
+        return Err(format!("{} names more than one next version", record.display()));
+    }
+    let build = root.join(format!("phoenix-{version}"));
+    let canonical_root = std::fs::canonicalize(root).map_err(|err| err.to_string())?;
+    let canonical_build =
+        std::fs::canonicalize(&build).map_err(|err| format!("could not resolve {}: {err}", build.display()))?;
+    if canonical_build.parent() != Some(canonical_root.as_path()) || canonical_build.file_name() != build.file_name() {
+        return Err(format!("{} resolves outside its launcher directory", build.display()));
+    }
+    Ok(build)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn native_bundle_executable(build: &Path) -> Result<PathBuf, String> {
+    let exe = runtime_executable(build).map_err(|err| err.to_string())?;
+    let relative = exe.strip_prefix(build).map_err(|err| err.to_string())?;
+    let parts: Vec<_> = relative.components().collect();
+    let [
+        Component::Normal(app),
+        Component::Normal(contents),
+        Component::Normal(macos),
+        Component::Normal(_),
+    ] = parts.as_slice()
+    else {
+        return Err(format!(
+            "{} does not name a native app bundle executable",
+            exe.display()
+        ));
+    };
+    if Path::new(app).extension().is_none_or(|ext| ext != "app") || *contents != "Contents" || *macos != "MacOS" {
+        return Err(format!(
+            "{} does not name a native app bundle executable",
+            exe.display()
+        ));
+    }
+    let canonical_build = std::fs::canonicalize(build).map_err(|err| err.to_string())?;
+    let resolved = std::fs::canonicalize(&exe).map_err(|err| format!("could not resolve {}: {err}", exe.display()))?;
+    if resolved != canonical_build.join(relative) || !resolved.is_file() {
+        return Err(format!("{} resolves outside its packaged location", exe.display()));
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launcher_operations_are_exclusive_and_release_their_lock() {
+        let root = build_with("launcher-lock", b"{}");
+        let lock = lock_launcher(&root).unwrap();
+        assert!(lock_launcher(&root).is_err());
+        drop(lock);
+        assert!(lock_launcher(&root).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     const WINDOWS: &str = r#"{"bundle_id": null, "channel": "canary", "platform": "win", "runtime_executable": "DiscordCanary.exe", "version": 2}"#;
     const LINUX: &str = r#"{"bundle_id": null, "channel": "canary", "platform": "linux", "runtime_executable": "DiscordCanary", "version": 2}"#;
@@ -170,5 +271,86 @@ mod tests {
         assert!(matches!(found, Err(PackagingError::NoRuntimeExecutable(_))));
         let (_, found) = read("not-json", b"runtime_executable = DiscordCanary.exe");
         assert!(matches!(found, Err(PackagingError::Malformed(..))));
+    }
+
+    #[test]
+    fn launcher_selection_uses_next_instead_of_a_newer_unselected_build() {
+        let root = build_with("selected", b"{}");
+        std::fs::create_dir_all(root.join("install-state")).unwrap();
+        std::fs::create_dir_all(root.join("phoenix-2.0.9")).unwrap();
+        std::fs::create_dir_all(root.join("phoenix-2.0.10")).unwrap();
+        std::fs::write(root.join("install-state/phoenix.toml"), "next = \"2.0.9\"\n").unwrap();
+        assert_eq!(selected_build(&root).unwrap(), root.join("phoenix-2.0.9"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn malformed_duplicate_and_oversized_launcher_selections_are_refused() {
+        let root = build_with("bad-selection", b"{}");
+        std::fs::create_dir_all(root.join("install-state")).unwrap();
+        let path = root.join("install-state/phoenix.toml");
+        for text in [
+            "next = \"../../elsewhere\"",
+            "next = \"..\"",
+            "next = \"2..1\"",
+            "next = \"\"",
+            "next = \"2.0.1\"\nnext = \"2.0.2\"",
+            "current = \"2.0.1\"",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert!(selected_build(&root).is_err(), "{text}");
+        }
+        std::fs::write(path, " ".repeat(4097)).unwrap();
+        assert!(selected_build(&root).unwrap_err().contains("larger than 4096"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_packaging_requires_an_existing_direct_bundle_executable() {
+        let root = build_with(
+            "native-shape",
+            br#"{"runtime_executable":"Discord.app/Contents/MacOS/Discord"}"#,
+        );
+        let exe = root.join("Discord.app/Contents/MacOS/Discord");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"fixture").unwrap();
+        assert_eq!(
+            native_bundle_executable(&root).unwrap(),
+            std::fs::canonicalize(&exe).unwrap()
+        );
+        for name in [
+            "Discord",
+            "Discord.app/Contents/Resources/Discord",
+            "nested/Discord.app/Contents/MacOS/Discord",
+        ] {
+            std::fs::write(
+                root.join(PACKAGING),
+                serde_json::json!({"runtime_executable":name}).to_string(),
+            )
+            .unwrap();
+            assert!(native_bundle_executable(&root).is_err(), "{name}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_build_and_native_packaging_refuse_symlink_escapes() {
+        let root = build_with(
+            "native-symlink",
+            br#"{"runtime_executable":"Discord.app/Contents/MacOS/Discord"}"#,
+        );
+        let outside = build_with("native-outside", b"{}");
+        std::fs::create_dir_all(root.join("install-state")).unwrap();
+        std::fs::write(root.join("install-state/phoenix.toml"), "next = \"2.0.1\"").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("phoenix-2.0.1")).unwrap();
+        assert!(selected_build(&root).is_err());
+        let exe = root.join("Discord.app/Contents/MacOS/Discord");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(outside.join("Discord"), b"fixture").unwrap();
+        std::os::unix::fs::symlink(outside.join("Discord"), &exe).unwrap();
+        assert!(native_bundle_executable(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
     }
 }

@@ -16,7 +16,7 @@ You can join our [Discord server](https://equicord.org/discord) for commits, cha
 | --- | --- |
 | Windows | The furthest along. Every feature is built here first. |
 | Linux | Plugins, gateway events and the settings pages work. Message hooks, REST, toasts, the typing hook and devtools are not ported yet. |
-| macOS | The loader attaches. Plugins and the settings pages are not ported yet. |
+| macOS | Regular Discord's Phoenix toggle can load Equicord, checked live on Apple Silicon before this was ported to the current code. Most features still need a check on a real Mac. See the [compatibility notes](docs/macos-phoenix-compatibility.md). |
 
 ## Installing Equicord Devbuild
 
@@ -63,6 +63,32 @@ Or start Phoenix with `LD_PRELOAD=/path/to/libequicord.so`.
 
 MacOS
 
+To use regular Discord's Phoenix toggle, quit Phoenix and install into the
+native build selected by Discord's launcher:
+
+```shell
+just build
+just inject
+```
+
+Start regular Discord normally. When its own toggle selects Phoenix, that
+native bundle loads Equicord. Switching back selects Electron and leaves any
+existing Electron mod unchanged. This installer does not change the toggle
+preference or make an unavailable switch appear.
+
+`just uninject` restores the original native bundles installed through this
+tool and disables automatic repatching. Quit those Phoenix clients first.
+After rebuilding Equicord, rerun `just inject` while Phoenix is closed to
+update the installed loader.
+
+For another channel or a staged test installation, pass its Discord data
+directory to `just inject` or `just uninject`. The directory must contain
+`install-state/phoenix.toml` and the selected `phoenix-<version>` build.
+See [macOS compatibility notes](docs/macos-phoenix-compatibility.md#launcher-managed-installation)
+for backups, refusal conditions and update limitations.
+
+For a standalone test copy instead:
+
 ```shell
 just launch "/path/to/Discord Phoenix.app"
 ```
@@ -76,7 +102,7 @@ target\release\equicord-inject.exe --install --name "My Chat" --icon C:\path\to\
 just launch --name "My Chat" --icon /path/to/icon.png /path/to/discord-phoenix
 ```
 
-On Windows, `just inject` also takes them, but a name with spaces only works with the command above. On Linux and macOS, launching without them goes back to the default.
+On Windows, `just inject` also takes them, but a name with spaces only works with the command above. On Linux and macOS, launching without them goes back to the default. The macOS `just inject` refuses them, because it keeps Discord's own app.
 
 The log is in `~/.local/share/equicord/equicord.log` on Linux and macOS.
 

@@ -20,3 +20,4 @@ Tools and platform notes:
 | [../tools/equicord-devkit/README.md](../tools/equicord-devkit/README.md) | You are looking for an anchor in a Phoenix binary |
 | [../scripts/linux-crash-backtrace.md](../scripts/linux-crash-backtrace.md) | Phoenix crashes on Linux and you need a backtrace |
 | [../scripts/macos-README.md](../scripts/macos-README.md) | You were sent a macOS test build |
+| [macos-phoenix-compatibility.md](macos-phoenix-compatibility.md) | You install Equicord into the Phoenix that regular Discord starts on macOS |
