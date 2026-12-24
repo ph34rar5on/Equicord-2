@@ -562,6 +562,8 @@ mod hooks {
 
     pub(in super::super) fn install(image: &Image) -> Result<Routes, String> {
         let routes = super::locate(image)?;
+        // This reads the click handler, so it has to come before the hook that rewrites it.
+        let emoji = super::locate_emoji_view(image, &routes);
         // SAFETY: locate matched each target to the type of its original and detour. The detours only forward
         // until READY is set.
         unsafe {
@@ -587,7 +589,7 @@ mod hooks {
                 &COMPACT_CLICK,
             )?;
         }
-        match super::locate_emoji_view(image, &routes) {
+        match emoji {
             Ok(emoji) => {
                 let _ = GIF_TAB.set(emoji.gifs);
                 // SAFETY: locate matched the row to a function of two words that returns one.
