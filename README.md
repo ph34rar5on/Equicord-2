@@ -16,7 +16,7 @@ You can join our [Discord server](https://equicord.org/discord) for commits, cha
 | --- | --- |
 | Windows | The furthest along. Every feature is built here first. |
 | Linux | Plugins, gateway events and the settings pages work. Message hooks, REST, toasts, the typing hook and devtools are not ported yet. |
-| macOS | Regular Discord's Phoenix toggle can load Equicord, checked live on Apple Silicon before this was ported to the current code. Most features still need a check on a real Mac. See the [compatibility notes](docs/macos-phoenix-compatibility.md). |
+| macOS | Regular Discord's Phoenix toggle can load Equicord, checked live on Apple Silicon. Most features still need a check on a real Mac. See the [compatibility notes](docs/macos-phoenix-compatibility.md). |
 
 ## Installing Equicord Devbuild
 

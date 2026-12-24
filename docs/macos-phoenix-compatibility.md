@@ -22,8 +22,8 @@ data paths. Equicord uses persistent `~/.local/share/equicord` storage unless
 ### Launcher round trip on the earlier code
 
 On 2026-12-22 (UTC), this installation was verified live on Phoenix 2.0.101989
-arm64 at commit `5a6586fa` on `dev`. It has not been repeated since the installer
-was brought to `main`. A staged bundle first executed without a DYLD
+arm64 at commit `5a6586fa` on `dev`. A later check on newer code is
+[below](#still-to-check-on-a-real-mac). A staged bundle first executed without a DYLD
 preload, completed its natural allocator re-exec, loaded the bundle-contained
 dylib and passed a 60-second soak. Staged uninstall restored the exact original
 bundle inventory and valid vendor signature.
@@ -97,21 +97,18 @@ active, and do not discard the original backup to force a retry.
 
 ## Still to check on a real Mac
 
-The installer came from `dev`, where it was tested live. On `main` it has only
-been compile-checked and linted for macOS from Linux, which neither links the
-library nor runs the macOS tests.
+On 2026-12-24, commit `d9e2149b` was built, installed and toggled on Apple
+Silicon with Phoenix 2.0.102170. Phoenix loaded Equicord after switching from
+Electron, also after a full restart of Discord, with `hook: self-test ok` and
+`366 loaded (30 active)`. An older install had been put back by hand first.
+These steps have not been run on a Mac yet:
 
-1. Run `just test` and `just build` on the Mac. The install, uninstall, signing
-   and lock tests only run there.
-2. Quit Phoenix, run `just inject`, start regular Discord and use its toggle.
-   The running executable must be inside `phoenix-<version>`, and
-   `~/.local/share/equicord/equicord.log` must show `hook: self-test ok` and the
-   loaded plugins.
-3. Switch back to Electron and confirm that it opens unchanged.
-4. Run `just inject` again after a rebuild and confirm that the new library loads.
-5. Run `just uninject` with Phoenix closed and confirm that Phoenix starts
+1. Run `just inject` over an older install that has only `Discord.orig` and
+   `CodeResources.orig`, and confirm that it upgrades it.
+2. Run `just inject` again after a rebuild and confirm that the new library loads.
+3. Run `just uninject` with Phoenix closed and confirm that Phoenix starts
    without Equicord and with Discord's own signature.
-6. Let Discord update Phoenix while it runs, and confirm that the next
+4. Let Discord update Phoenix while it runs, and confirm that the next
    `phoenix-<version>` is patched.
 
 Also unverified: settings navigation and text input, notifications, individual
