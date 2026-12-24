@@ -52,8 +52,19 @@ The installer makes a full original backup at
 `Discord.app.equicord-backup/original.app`, beside the selected native bundle.
 `install.json` in that backup directory records the original and installed
 bundle inventories and loader identity. Existing backups are not overwritten.
-Staging, signing and signature verification complete before an atomic bundle
-exchange. Signing failure leaves the live app unchanged.
+Staging, signing and signature verification complete before the live app is
+touched. Then only the executable, the library and `CodeResources` are traded,
+and all of them go back if one step fails.
+
+The app folder itself is never replaced. On macOS 27.3.1, installs up to commit
+`d8a88822` swapped the whole folder, and macOS then refused Phoenix's
+notifications with `UNErrorDomain` code 1. To repair such an install, quit
+Phoenix, run `just uninject`, start Phoenix once, quit it and run `just inject`.
+
+macOS can refuse changes to the app from a terminal until that terminal is
+turned on under System Settings > Privacy & Security > App Management. The
+installer then stops, leaves the app unchanged and says so. It never changes
+that setting.
 
 The local signature retains only existing camera, microphone and network
 boolean entitlements. Discord's team/application identifiers, associated
@@ -72,11 +83,13 @@ Another successful explicit install re-enables it.
 Changes to bundle files, permissions or backup state cause a refusal rather
 than an overwrite. An install made by an older Equicord, which kept only
 `Discord.orig` and `CodeResources.orig`, is first put back to the original
-bundle and must carry a valid Apple-issued signature before anything is replaced. Missing
-installed libraries and other unrecorded installations are refused. Keep the backup when any operation fails.
-An interrupted transaction may leave a lock or staged bundle that needs manual
-inspection. Do not remove those while an installer, uninstaller or watcher is
-active, and do not discard the original backup to force a retry.
+bundle and must carry a valid Apple-issued signature before anything is
+replaced. Missing installed libraries and other unrecorded installations are
+refused. Keep the backup when any operation fails.
+An interrupted install or removal is put back to the original by the next
+`just inject` or `just uninject`. It may leave a lock that needs manual
+inspection. Do not remove the lock while an installer, uninstaller or watcher
+is active, and do not discard the original backup to force a retry.
 
 ### Update limitations
 
@@ -101,14 +114,18 @@ On 2026-12-24, commit `d9e2149b` was built, installed and toggled on Apple
 Silicon with Phoenix 2.0.102170. Phoenix loaded Equicord after switching from
 Electron, also after a full restart of Discord, with `hook: self-test ok` and
 `366 loaded (30 active)`. An older install had been put back by hand first.
-These steps have not been run on a Mac yet:
+That commit still swapped the whole app folder. Trading the three files by hand
+kept notifications working in one run, but the installer that does it has not
+been run on a Mac. These steps have not been run either:
 
-1. Run `just inject` over an older install that has only `Discord.orig` and
+1. Run `just inject`, toggle to Phoenix and confirm that its log says
+   `notification authorization` with status 2 and that a notification appears.
+2. Run `just inject` over an older install that has only `Discord.orig` and
    `CodeResources.orig`, and confirm that it upgrades it.
-2. Run `just inject` again after a rebuild and confirm that the new library loads.
-3. Run `just uninject` with Phoenix closed and confirm that Phoenix starts
+3. Run `just inject` again after a rebuild and confirm that the new library loads.
+4. Run `just uninject` with Phoenix closed and confirm that Phoenix starts
    without Equicord and with Discord's own signature.
-4. Let Discord update Phoenix while it runs, and confirm that the next
+5. Let Discord update Phoenix while it runs, and confirm that the next
    `phoenix-<version>` is patched.
 
 Also unverified: settings navigation and text input, notifications, individual
