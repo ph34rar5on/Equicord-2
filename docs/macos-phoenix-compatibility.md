@@ -83,11 +83,13 @@ Another successful explicit install re-enables it.
 Changes to bundle files, permissions or backup state cause a refusal rather
 than an overwrite. An install made by an older Equicord, which kept only
 `Discord.orig` and `CodeResources.orig`, is first put back to the original
-bundle and must carry a valid Apple-issued signature before anything is replaced. Missing
-installed libraries and other unrecorded installations are refused. Keep the backup when any operation fails.
+bundle and must carry a valid Apple-issued signature before anything is
+replaced. Missing installed libraries and other unrecorded installations are
+refused. Keep the backup when any operation fails.
 An interrupted install or removal is put back to the original by the next
-`just inject` or `just uninject`. It may leave a lock that needs manual inspection. Do not remove those while an installer, uninstaller or watcher is
-active, and do not discard the original backup to force a retry.
+`just inject` or `just uninject`. It may leave a lock that needs manual
+inspection. Do not remove the lock while an installer, uninstaller or watcher
+is active, and do not discard the original backup to force a retry.
 
 ### Update limitations
 
