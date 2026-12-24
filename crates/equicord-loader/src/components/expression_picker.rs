@@ -22,6 +22,9 @@ use crate::{
     },
 };
 
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "expression_picker_arm64.rs"]
+mod arm64;
 #[path = "expression_video.rs"]
 mod video;
 
@@ -1018,6 +1021,27 @@ fn gallery_scrollbar(_: &Gpui, viewport: Div, _: f32, _: f32) -> Div {
     viewport
 }
 
+/// # Safety
+/// `window` and `context` are the picker root's own arguments, and `original` renders it.
+unsafe fn in_picker<R>(window: *mut c_void, context: *const *mut c_void, original: impl FnOnce() -> R) -> R {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    gpui::observe_composer_expression(window);
+    trace_picker(1, "root");
+    if !READY.load(Relaxed) || !extensions::has_visible_slot(SLOT) {
+        ACTIVE.store(false, Relaxed);
+        return original();
+    }
+    // SAFETY: the validated root uses the app pointer in its live context's first word.
+    let app = unsafe { context.read() };
+    VIEW.store(Gpui::rendered_view_id(window), Relaxed);
+    IN_PICKER.set(true);
+    RENDER_CONTEXT.set((window, app));
+    let result = gpui::render_with_app(app, original);
+    RENDER_CONTEXT.set((std::ptr::null_mut(), std::ptr::null_mut()));
+    IN_PICKER.set(false);
+    result
+}
+
 unsafe extern "C-unwind" fn render_root(
     out: usize,
     view: usize,
@@ -1025,83 +1049,72 @@ unsafe extern "C-unwind" fn render_root(
     window: *mut c_void,
     context: *const *mut c_void,
 ) -> usize {
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    gpui::observe_composer_expression(window);
-    trace_picker(1, "root");
     let original = ROOT.get().expect("expression root installed before use");
-    if !READY.load(Relaxed) || !extensions::has_visible_slot(SLOT) {
-        ACTIVE.store(false, Relaxed);
-        // SAFETY: forward the validated native render call.
-        return unsafe { original(out, view, input, window, context) };
-    }
-    // SAFETY: the validated root uses the app pointer in its live context's first word.
-    let app = unsafe { context.read() };
-    VIEW.store(Gpui::rendered_view_id(window), Relaxed);
-    IN_PICKER.set(true);
-    RENDER_CONTEXT.set((window, app));
-    let result = gpui::render_with_app(app, || {
-        // SAFETY: preserve all original native arguments and the return buffer.
-        unsafe { original(out, view, input, window, context) }
-    });
-    RENDER_CONTEXT.set((std::ptr::null_mut(), std::ptr::null_mut()));
-    IN_PICKER.set(false);
-    result
+    // SAFETY: preserve all original native arguments and the return buffer.
+    unsafe { in_picker(window, context, || original(out, view, input, window, context)) }
 }
 
-unsafe extern "C-unwind" fn render_tabs(out: *mut [u64; 4], row: *mut Div) -> *mut [u64; 4] {
+/// The navigation with the plugin's tab at its end, in place of the Div `row` holds.
+///
+/// # Safety
+/// `row` is the completed navigation a native conversion is about to consume.
+unsafe fn add_tab(row: *mut Div) -> Option<Div> {
     trace_picker(2, "navigation");
-    let original = TABS.get().expect("expression tab conversion installed before use");
     let extension = (IN_PICKER.get() && gpui::is_ready())
         .then(|| extensions::visible_for_slot(SLOT).into_iter().next())
         .flatten();
-    if let Some(entry) = extension {
-        let label = entry.meta["label"].as_str().unwrap_or("Favourite Anything");
-        // SAFETY: this conversion consumes the caller's completed navigation Div.
-        let parent = unsafe { row.read() };
-        let g = Gpui;
-        let active = ACTIVE.load(Relaxed);
-        let (fallback_ink, overlay) = if crate::api::styles::host_light_mode() {
-            ([0.0, 0.0, 0.18, 1.0], 0.0)
-        } else {
-            ([0.628, 0.64, 0.88, 1.0], 1.0)
-        };
-        let (_, app) = RENDER_CONTEXT.get();
-        // SAFETY: the picker root supplies the app for this native render.
-        let ink = unsafe { super::theme_engine::active_token(app, "text-default") }.unwrap_or(fallback_ink);
-        let tab = g.style(g.flex(g.div()), |s| {
-            s.px::<4>(s.layout.corner_radii, 8.0);
-            s.px::<1>(s.layout.padding + 8, 12.0);
-            s.px::<1>(s.layout.padding + 24, 12.0);
-            s.px::<1>(s.layout.size + 8, 30.0);
-            s.put(s.layout.align_items, 4u8);
-            s.put(s.layout.justify_content, 4u8);
-            s.put(s.layout.white_space, 1u8);
-            s.flex_shrink(0.0);
-            if active {
-                s.background([0.0, 0.0, overlay, 0.12]);
-            }
-        });
-        let tab = if active {
-            tab
-        } else {
-            g.hover_background(tab, [0.0, 0.0, overlay, 0.08])
-        };
-        let label = g.style(g.text(label, 14.0, 600.0, ink), |s| {
-            s.px::<1>(s.layout.line_height, 18.0);
-        });
-        let tab = g.child(tab, label);
-        let mut tabs = g.child(
-            parent,
-            g.attach_left_click(tab, OPEN, |action, app| {
-                on_click(action);
-                redraw_on_app(app);
-            }),
-        );
-        // SAFETY: preserve the native conversion and its AnyElement output.
-        return unsafe { original(out, &mut tabs) };
+    let entry = extension?;
+    let label = entry.meta["label"].as_str().unwrap_or("Favourite Anything");
+    // SAFETY: this conversion consumes the caller's completed navigation Div.
+    let parent = unsafe { row.read() };
+    let g = Gpui;
+    let active = ACTIVE.load(Relaxed);
+    let (fallback_ink, overlay) = if crate::api::styles::host_light_mode() {
+        ([0.0, 0.0, 0.18, 1.0], 0.0)
+    } else {
+        ([0.628, 0.64, 0.88, 1.0], 1.0)
+    };
+    let (_, app) = RENDER_CONTEXT.get();
+    // SAFETY: the picker root supplies the app for this native render.
+    let ink = unsafe { super::theme_engine::active_token(app, "text-default") }.unwrap_or(fallback_ink);
+    let tab = g.style(g.flex(g.div()), |s| {
+        s.px::<4>(s.layout.corner_radii, 8.0);
+        s.px::<1>(s.layout.padding + 8, 12.0);
+        s.px::<1>(s.layout.padding + 24, 12.0);
+        s.px::<1>(s.layout.size + 8, 30.0);
+        s.put(s.layout.align_items, 4u8);
+        s.put(s.layout.justify_content, 4u8);
+        s.put(s.layout.white_space, 1u8);
+        s.flex_shrink(0.0);
+        if active {
+            s.background([0.0, 0.0, overlay, 0.12]);
+        }
+    });
+    let tab = if active {
+        tab
+    } else {
+        g.hover_background(tab, [0.0, 0.0, overlay, 0.08])
+    };
+    let label = g.style(g.text(label, 14.0, 600.0, ink), |s| {
+        s.px::<1>(s.layout.line_height, 18.0);
+    });
+    let tab = g.child(tab, label);
+    Some(g.child(
+        parent,
+        g.attach_left_click(tab, OPEN, |action, app| {
+            on_click(action);
+            redraw_on_app(app);
+        }),
+    ))
+}
+
+unsafe extern "C-unwind" fn render_tabs(out: *mut [u64; 4], row: *mut Div) -> *mut [u64; 4] {
+    let original = TABS.get().expect("expression tab conversion installed before use");
+    // SAFETY: preserve the native conversion and its AnyElement output.
+    unsafe {
+        let mut tabs = add_tab(row);
+        original(out, tabs.as_mut().map_or(row, std::ptr::from_mut))
     }
-    // SAFETY: forward the untouched native navigation.
-    unsafe { original(out, row) }
 }
 
 unsafe extern "C-unwind" fn on_compact_click(capture: usize, event: usize, window: usize, app: *mut c_void) {
@@ -1160,99 +1173,14 @@ unsafe extern "C-unwind" fn render_panel(out: *mut c_void, child: *mut [u64; 4])
 }
 
 pub fn install(image: &Image) -> String {
-    if !cfg!(all(windows, target_arch = "x86_64")) {
-        return "expression_picker: unavailable on this platform".into();
-    }
-    let result = (|| {
-        let routes = locate(image)?;
-        replace_direct_call(
-            image,
-            routes.tabs.0,
-            routes.tabs.1,
-            render_tabs as *const () as usize,
-            || {
-                // SAFETY: locate verified the native two-argument Div conversion.
-                TABS.set(unsafe { std::mem::transmute::<usize, BuildTabs>(routes.tabs.1) })
-                    .map_err(|_| "tabs already installed")
-            },
-        )?;
-        replace_direct_call(
-            image,
-            routes.panel.0,
-            routes.panel.1,
-            if routes.nested {
-                render_nested_panel as *const () as usize
-            } else {
-                render_panel as *const () as usize
-            },
-            || {
-                if routes.nested {
-                    NESTED_PANEL
-                        .set(unsafe { std::mem::transmute::<usize, NestedPanel>(routes.panel.1) })
-                        .map_err(|_| "nested panel already installed")
-                } else {
-                    PANEL
-                        .set(unsafe { std::mem::transmute::<usize, AppendPanel>(routes.panel.1) })
-                        .map_err(|_| "panel already installed")
-                }
-            },
-        )?;
-        replace_direct_call(
-            image,
-            routes.root.0,
-            routes.root.1,
-            render_root as *const () as usize,
-            || {
-                // SAFETY: locate verified the complete five-argument native root.
-                ROOT.set(unsafe { std::mem::transmute::<usize, Root>(routes.root.1) })
-                    .map_err(|_| "root already installed")
-            },
-        )?;
-        // SAFETY: the located Closure vtable validates the complete four-argument prototype.
-        unsafe { Hook::install(routes.stock_click, on_stock_click as *const () as usize, &STOCK_CLICK) }?;
-        replace_direct_call(
-            image,
-            routes.compact_tabs.0,
-            routes.compact_tabs.1,
-            render_tabs as *const () as usize,
-            || Ok(()),
-        )?;
-        replace_direct_call(
-            image,
-            routes.compact_panel.0,
-            routes.compact_panel.1,
-            render_compact_panel as *const () as usize,
-            || {
-                COMPACT_PANEL
-                    .set(unsafe { std::mem::transmute::<usize, CompactPanel>(routes.compact_panel.1) })
-                    .map_err(|_| "compact panel already installed")
-            },
-        )?;
-        unsafe {
-            Hook::install(
-                routes.compact_click,
-                on_compact_click as *const () as usize,
-                &COMPACT_CLICK,
-            )
-        }?;
-        match locate_sticker_preview(image)
-            .and_then(|at| locate_sticker_context(image, at).map(|context| (at, context)))
-        {
-            Ok((at, context)) => {
-                // SAFETY: the locators verified the renderer and context builders together.
-                let _ = STICKER_PREVIEW.set(unsafe {
-                    StickerTools {
-                        render: std::mem::transmute::<usize, StickerPreview>(at),
-                        context: std::mem::transmute::<usize, StickerContext>(context),
-                    }
-                });
-            }
-            Err(error) => crate::log(&format!("expression_picker: {error}")),
-        }
-        TRACE_PICKER.store(std::env::var_os("EQUICORD_TRACE_PICKER").is_some(), Relaxed);
-        READY.store(true, Relaxed);
-        Ok::<_, String>(routes)
-    })();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let result = arm64::install(image);
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let result = if cfg!(all(windows, target_arch = "x86_64")) {
+        install_x86(image)
+    } else {
+        Err("unavailable on this platform".to_owned())
+    };
     match result {
         Ok(routes) => format!(
             "expression_picker: tabs at {:#x}, panel at {:#x}",
@@ -1261,6 +1189,96 @@ pub fn install(image: &Image) -> String {
         ),
         Err(error) => format!("expression_picker: {error}"),
     }
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn install_x86(image: &Image) -> Result<Routes, String> {
+    let routes = locate(image)?;
+    replace_direct_call(
+        image,
+        routes.tabs.0,
+        routes.tabs.1,
+        render_tabs as *const () as usize,
+        || {
+            // SAFETY: locate verified the native two-argument Div conversion.
+            TABS.set(unsafe { std::mem::transmute::<usize, BuildTabs>(routes.tabs.1) })
+                .map_err(|_| "tabs already installed")
+        },
+    )?;
+    replace_direct_call(
+        image,
+        routes.panel.0,
+        routes.panel.1,
+        if routes.nested {
+            render_nested_panel as *const () as usize
+        } else {
+            render_panel as *const () as usize
+        },
+        || {
+            if routes.nested {
+                NESTED_PANEL
+                    .set(unsafe { std::mem::transmute::<usize, NestedPanel>(routes.panel.1) })
+                    .map_err(|_| "nested panel already installed")
+            } else {
+                PANEL
+                    .set(unsafe { std::mem::transmute::<usize, AppendPanel>(routes.panel.1) })
+                    .map_err(|_| "panel already installed")
+            }
+        },
+    )?;
+    replace_direct_call(
+        image,
+        routes.root.0,
+        routes.root.1,
+        render_root as *const () as usize,
+        || {
+            // SAFETY: locate verified the complete five-argument native root.
+            ROOT.set(unsafe { std::mem::transmute::<usize, Root>(routes.root.1) })
+                .map_err(|_| "root already installed")
+        },
+    )?;
+    // SAFETY: the located Closure vtable validates the complete four-argument prototype.
+    unsafe { Hook::install(routes.stock_click, on_stock_click as *const () as usize, &STOCK_CLICK) }?;
+    replace_direct_call(
+        image,
+        routes.compact_tabs.0,
+        routes.compact_tabs.1,
+        render_tabs as *const () as usize,
+        || Ok(()),
+    )?;
+    replace_direct_call(
+        image,
+        routes.compact_panel.0,
+        routes.compact_panel.1,
+        render_compact_panel as *const () as usize,
+        || {
+            COMPACT_PANEL
+                .set(unsafe { std::mem::transmute::<usize, CompactPanel>(routes.compact_panel.1) })
+                .map_err(|_| "compact panel already installed")
+        },
+    )?;
+    unsafe {
+        Hook::install(
+            routes.compact_click,
+            on_compact_click as *const () as usize,
+            &COMPACT_CLICK,
+        )
+    }?;
+    match locate_sticker_preview(image).and_then(|at| locate_sticker_context(image, at).map(|context| (at, context))) {
+        Ok((at, context)) => {
+            // SAFETY: the locators verified the renderer and context builders together.
+            let _ = STICKER_PREVIEW.set(unsafe {
+                StickerTools {
+                    render: std::mem::transmute::<usize, StickerPreview>(at),
+                    context: std::mem::transmute::<usize, StickerContext>(context),
+                }
+            });
+        }
+        Err(error) => crate::log(&format!("expression_picker: {error}")),
+    }
+    TRACE_PICKER.store(std::env::var_os("EQUICORD_TRACE_PICKER").is_some(), Relaxed);
+    READY.store(true, Relaxed);
+    Ok(routes)
 }
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]
