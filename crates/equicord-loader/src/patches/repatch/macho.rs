@@ -278,7 +278,9 @@ impl Bundle {
         ] {
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) if !meta.is_dir() => return Err(format!("{} is not a real directory", path.display())),
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.to_string()),
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("could not inspect {}: {err}", path.display()));
+                }
                 _ => {}
             }
         }
@@ -288,7 +290,7 @@ impl Bundle {
 
 fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     if !std::fs::symlink_metadata(path)
-        .map_err(|err| err.to_string())?
+        .map_err(|err| format!("could not inspect {}: {err}", path.display()))?
         .is_file()
     {
         return Err(format!("{} is not a regular file", path.display()));
@@ -329,7 +331,8 @@ fn tree_hash(app: &Path) -> Result<String, String> {
             return Err("the app bundle inventory exceeds its limits".to_owned());
         }
         *count += 1;
-        let meta = std::fs::symlink_metadata(path).map_err(|err| err.to_string())?;
+        let meta =
+            std::fs::symlink_metadata(path).map_err(|err| format!("could not inspect {}: {err}", path.display()))?;
         let relative = path.strip_prefix(root).map_err(|err| err.to_string())?;
         let name = relative.as_os_str().as_bytes();
         manifest.extend_from_slice(&(name.len() as u64).to_le_bytes());
@@ -340,9 +343,9 @@ fn tree_hash(app: &Path) -> Result<String, String> {
         if meta.is_dir() {
             manifest.push(b'd');
             let mut entries = std::fs::read_dir(path)
-                .map_err(|err| err.to_string())?
+                .map_err(|err| format!("could not list {}: {err}", path.display()))?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| format!("could not list {}: {err}", path.display()))?;
             entries.sort_by_key(|entry| entry.file_name());
             for entry in entries {
                 walk(root, &entry.path(), manifest, count, depth + 1)?;
@@ -351,12 +354,14 @@ fn tree_hash(app: &Path) -> Result<String, String> {
             manifest.push(b'f');
             manifest.extend_from_slice(hash(path)?.as_bytes());
         } else if meta.file_type().is_symlink() {
-            let target = std::fs::canonicalize(path).map_err(|err| err.to_string())?;
+            let target = std::fs::canonicalize(path)
+                .map_err(|err| format!("could not resolve the link {}: {err}", path.display()))?;
             if !target.starts_with(root) {
                 return Err(format!("{} links outside its app bundle", path.display()));
             }
             manifest.push(b'l');
-            let target = std::fs::read_link(path).map_err(|err| err.to_string())?;
+            let target =
+                std::fs::read_link(path).map_err(|err| format!("could not read the link {}: {err}", path.display()))?;
             let target = target.as_os_str().as_bytes();
             manifest.extend_from_slice(&(target.len() as u64).to_le_bytes());
             manifest.extend_from_slice(target);
@@ -368,7 +373,7 @@ fn tree_hash(app: &Path) -> Result<String, String> {
         }
         Ok(())
     }
-    let root = std::fs::canonicalize(app).map_err(|err| err.to_string())?;
+    let root = std::fs::canonicalize(app).map_err(|err| format!("could not resolve {}: {err}", app.display()))?;
     let mut manifest = Vec::new();
     walk(&root, &root, &mut manifest, &mut 0, 0)?;
     let mut child = Command::new("/usr/bin/shasum")
@@ -542,7 +547,7 @@ fn exchange(first: &Path, second: &Path) -> Result<(), String> {
 }
 
 fn refuse_running(exe: &Path) -> Result<(), String> {
-    let exe = std::fs::canonicalize(exe).map_err(|err| err.to_string())?;
+    let exe = std::fs::canonicalize(exe).map_err(|err| format!("could not resolve {}: {err}", exe.display()))?;
     let processes = run(Command::new("/bin/ps").args(["-axo", "comm="]))?;
     if String::from_utf8_lossy(&processes)
         .lines()
@@ -630,7 +635,7 @@ fn sign_bundle(original_exe: &Path, app: &Path, executable: &Path) -> Result<(),
 
 fn checked_record(bundle: &Bundle) -> Result<(Record, Stamp), String> {
     if !std::fs::symlink_metadata(&bundle.backup)
-        .map_err(|err| err.to_string())?
+        .map_err(|err| format!("could not inspect {}: {err}", bundle.backup.display()))?
         .is_dir()
     {
         return Err(format!("{} is not a real backup directory", bundle.backup.display()));
@@ -673,7 +678,8 @@ fn install_with(
         }
         verify_original(&bundle.app)?;
         let original = Stamp::read(&bundle, &bundle.app)?;
-        std::fs::create_dir(&bundle.backup).map_err(|err| err.to_string())?;
+        std::fs::create_dir(&bundle.backup)
+            .map_err(|err| format!("could not create {}: {err}", bundle.backup.display()))?;
         let saved = copy_bundle(&bundle.app, &bundle.backup.join("original.app")).and_then(|()| {
             if Stamp::read(&bundle, &bundle.backup.join("original.app"))? != original {
                 return Err("the app changed while its original backup was being made".to_owned());
@@ -714,7 +720,8 @@ fn install_with(
             copy_bundle(&bundle.app, &staged)?;
             let staged_exe = staged.join(&bundle.executable);
             insert(&mut data, &spots);
-            std::fs::write(&staged_exe, &data).map_err(|err| err.to_string())?;
+            std::fs::write(&staged_exe, &data)
+                .map_err(|err| format!("could not write {}: {err}", staged_exe.display()))?;
             std::fs::create_dir_all(staged.join("Contents/Frameworks"))
                 .and_then(|()| std::fs::copy(lib, staged.join(LIBRARY)))
                 .map_err(|err| err.to_string())?;
