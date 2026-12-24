@@ -70,8 +70,10 @@ not Electron, and leaves an `equicord-disabled` marker to stop repatching.
 Another successful explicit install re-enables it.
 
 Changes to bundle files, permissions or backup state cause a refusal rather
-than an overwrite. Missing installed libraries and unrecorded old installations
-are not accepted as healthy installs. Keep the backup when any operation fails.
+than an overwrite. An install made by an older Equicord, which kept only
+`Discord.orig` and `CodeResources.orig`, is first put back to the original
+bundle and must pass its signature check before anything is replaced. Missing
+installed libraries and other unrecorded installations are refused. Keep the backup when any operation fails.
 An interrupted transaction may leave a lock or staged bundle that needs manual
 inspection. Do not remove those while an installer, uninstaller or watcher is
 active, and do not discard the original backup to force a retry.

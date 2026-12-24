@@ -633,6 +633,82 @@ fn sign_bundle(original_exe: &Path, app: &Path, executable: &Path) -> Result<(),
     verify(app)
 }
 
+// Older Equicord installs kept only the files they changed. Putting those back into a copy gives
+// the original bundle, which its own signature confirms before it replaces the live one.
+fn restore_older_install(
+    bundle: &Bundle,
+    exe: &Path,
+    verify_original: impl Fn(&Path) -> Result<(), String>,
+) -> Result<bool, String> {
+    let backup = &bundle.backup;
+    let saved = backup.join("Discord.orig");
+    if entry_exists(&backup.join("install.json"))? || !entry_exists(&saved)? {
+        return Ok(false);
+    }
+    if !std::fs::symlink_metadata(backup)
+        .map_err(|err| format!("could not inspect {}: {err}", backup.display()))?
+        .is_dir()
+    {
+        return Err(format!("{} is not a real backup directory", backup.display()));
+    }
+    let data = read_file(&saved, EXE_MAX)?;
+    if missing(&data)
+        .map_err(|err| format!("{}: {err}", saved.display()))?
+        .is_empty()
+    {
+        return Err(format!("{} is not an original Phoenix executable", saved.display()));
+    }
+    let resources = backup.join("CodeResources.orig");
+    let resources = if entry_exists(&resources)? {
+        Some(read_file(&resources, EXE_MAX)?)
+    } else {
+        None
+    };
+    let restored = backup.join("restored.app");
+    if entry_exists(&restored)? {
+        return Err(format!(
+            "{} is left from an interrupted restore, leaving everything untouched",
+            restored.display()
+        ));
+    }
+    let current = Stamp::read(bundle, &bundle.app)?;
+    let replaced = (|| {
+        copy_bundle(&bundle.app, &restored)?;
+        let write = |path: PathBuf, data: &[u8]| {
+            std::fs::write(&path, data).map_err(|err| format!("could not write {}: {err}", path.display()))
+        };
+        let remove = |path: PathBuf| match std::fs::remove_file(&path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("could not remove {}: {err}", path.display()))
+            }
+            _ => Ok(()),
+        };
+        write(restored.join(&bundle.executable), &data)?;
+        let sealed = restored.join("Contents/_CodeSignature/CodeResources");
+        match &resources {
+            Some(resources) => write(sealed, resources)?,
+            None => remove(sealed)?,
+        }
+        remove(restored.join(LIBRARY))?;
+        // Only an empty folder goes, which is one the older install made for its library.
+        let _ = std::fs::remove_dir(restored.join("Contents/Frameworks"));
+        verify_original(&restored)
+            .map_err(|err| format!("the older Equicord install could not be restored, leaving it untouched: {err}"))?;
+        if Stamp::read(bundle, &bundle.app)? != current {
+            return Err("the live app changed while its original was restored, leaving it untouched".to_owned());
+        }
+        refuse_running(exe)?;
+        exchange(&bundle.app, &restored)
+    })();
+    if let Err(err) = replaced {
+        let _ = std::fs::remove_dir_all(&restored);
+        return Err(err);
+    }
+    std::fs::remove_dir_all(backup)
+        .map_err(|err| format!("Phoenix is restored, but could not remove {}: {err}", backup.display()))?;
+    Ok(true)
+}
+
 fn checked_record(bundle: &Bundle) -> Result<(Record, Stamp), String> {
     if !std::fs::symlink_metadata(&bundle.backup)
         .map_err(|err| format!("could not inspect {}: {err}", bundle.backup.display()))?
@@ -667,6 +743,7 @@ fn install_with(
     bundle.launcher_ready()?;
     bundle.check(&bundle.app)?;
     refuse_running(exe)?;
+    restore_older_install(&bundle, exe, &verify_original)?;
     let data = read_file(exe, EXE_MAX)?;
     let spots = missing(&data).map_err(|err| format!("{}: {err}", exe.display()))?;
     let new_backup = !entry_exists(&bundle.backup)?;
@@ -792,6 +869,9 @@ fn uninstall_with(exe: &Path, verify_original: impl Fn(&Path) -> Result<(), Stri
     let _lock = bundle.lock()?;
     bundle.check(&bundle.app)?;
     refuse_running(exe)?;
+    if restore_older_install(&bundle, exe, &verify_original)? {
+        return Ok(true);
+    }
     if !bundle.backup.try_exists().map_err(|err| err.to_string())? {
         if missing(&read_file(exe, EXE_MAX)?)?.is_empty() {
             return Err("Phoenix has an Equicord load command but no original backup, leaving it untouched".to_owned());
@@ -1082,6 +1162,64 @@ mod tests {
         .unwrap();
         assert!(fixture.install().is_err());
         assert!(uninstall_with(&fixture.exe, |_| Ok(())).is_err());
+    }
+
+    fn older_install(fixture: &Fixture) {
+        let bundle = fixture.bundle();
+        let resources = bundle.app.join("Contents/_CodeSignature/CodeResources");
+        std::fs::create_dir(&bundle.backup).unwrap();
+        std::fs::copy(&fixture.exe, bundle.backup.join("Discord.orig")).unwrap();
+        std::fs::copy(&resources, bundle.backup.join("CodeResources.orig")).unwrap();
+        std::fs::write(bundle.backup.join("installed.sha256"), "0".repeat(64)).unwrap();
+        let mut data = std::fs::read(&fixture.exe).unwrap();
+        let spots = missing(&data).unwrap();
+        insert(&mut data, &spots);
+        std::fs::write(&fixture.exe, data).unwrap();
+        std::fs::write(resources, b"older resources").unwrap();
+        std::fs::create_dir(bundle.app.join("Contents/Frameworks")).unwrap();
+        std::fs::write(bundle.app.join(LIBRARY), b"older loader").unwrap();
+    }
+
+    #[test]
+    fn an_older_install_is_upgraded_with_the_true_original_as_its_backup() {
+        let fixture = Fixture::new("older-upgrade");
+        let original = fixture.stamp();
+        older_install(&fixture);
+        assert!(matches!(fixture.install(), Ok(Patched::Now)));
+        let bundle = fixture.bundle();
+        assert_eq!(
+            Stamp::read(&bundle, &bundle.backup.join("original.app")).unwrap(),
+            original
+        );
+        assert_eq!(std::fs::read(bundle.app.join(LIBRARY)).unwrap(), b"first loader");
+        assert!(!bundle.backup.join("Discord.orig").exists());
+        assert!(uninstall_with(&fixture.exe, |_| Ok(())).unwrap());
+        assert_eq!(fixture.stamp(), original);
+    }
+
+    #[test]
+    fn an_older_install_can_be_removed_without_upgrading_it() {
+        let fixture = Fixture::new("older-removal");
+        let original = fixture.stamp();
+        older_install(&fixture);
+        assert!(uninstall_with(&fixture.exe, |_| Ok(())).unwrap());
+        assert_eq!(fixture.stamp(), original);
+        assert!(!fixture.bundle().backup.exists());
+    }
+
+    #[test]
+    fn an_older_install_whose_original_fails_verification_is_left_alone() {
+        let fixture = Fixture::new("older-unverified");
+        older_install(&fixture);
+        let installed = fixture.stamp();
+        let refuse = |_: &Path| Err("invalid signature".to_owned());
+        assert!(install_with(&fixture.lib, &fixture.exe, |_, _, _| Ok(()), refuse).is_err());
+        assert!(uninstall_with(&fixture.exe, refuse).is_err());
+        assert_eq!(fixture.stamp(), installed);
+        let backup = fixture.bundle().backup;
+        assert!(backup.join("Discord.orig").is_file());
+        assert!(backup.join("CodeResources.orig").is_file());
+        assert!(!backup.join("restored.app").exists());
     }
 
     #[test]
