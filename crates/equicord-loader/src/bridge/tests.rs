@@ -11781,3 +11781,249 @@ fn platform_indicators_appear_in_chat_once_the_presence_arrives() {
     }
     plugins::unregister("PlatformIndicators");
 }
+
+fn mocked(status: u16, bytes: &[u8]) -> Result<crate::api::rest::Response, String> {
+    Ok(crate::api::rest::Response {
+        status,
+        headers: std::collections::BTreeMap::new(),
+        text: String::from_utf8_lossy(bytes).into_owned(),
+        bytes: bytes.to_vec(),
+    })
+}
+
+#[test]
+fn friend_codes_are_listed_created_copied_and_revoked_from_the_modal() {
+    static COPIED: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+    COPIED.lock().unwrap().clear();
+    let mut rig = Rig::new();
+    plugins::natives::register("copyToClipboard", |args| {
+        COPIED.lock().unwrap().push(args[0].clone());
+        Ok(json!(true))
+    });
+    let codes = std::sync::Arc::new(Mutex::new(vec![json!({
+        "code": "first", "expires_at": "2026-01-01T00:00:00Z", "uses": 1, "max_uses": 5
+    })]));
+    let server = codes.clone();
+    crate::api::rest::set_test_mock(Some(move |req: &Value| {
+        assert_eq!(req["path"], "/users/@me/invites");
+        let mut codes = server.lock().unwrap();
+        match req["method"].as_str().unwrap() {
+            "POST" => codes.push(json!({ "code": "second", "expires_at": null })),
+            "DELETE" => codes.clear(),
+            _ => {}
+        }
+        mocked(200, json!(*codes).to_string().as_bytes())
+    }));
+    // No modal opens without Phoenix, so this one keeps what it would show in the plugin's storage.
+    let open = "equicord.ui.modals.open.bind(equicord.ui.modals)";
+    let (_, code) = BUILTIN
+        .iter()
+        .find(|(_, code)| code.starts_with("// @name FriendCodes\n"))
+        .unwrap();
+    assert!(code.contains(open));
+    let code = code.replace(
+        open,
+        r#"(({ onAction, body, footer }) => {
+            const show = next => equicord.storage.set("shown", next);
+            show({ body, footer });
+            equicord.gateway.on("TEST_ACTION", ({ action }) => onAction(action));
+            return { id: 1, native: true, update: show, close() {} };
+        })"#,
+    );
+    settings_model::set("plugins.FriendCodes.enabled", true);
+    rig.load("FriendCodes", &code);
+    let button = rig.render_ui("FriendCodes", "friendCodes").unwrap();
+    rig.ui_action("FriendCodes", "friendCodes", button["action"].as_str().unwrap(), None);
+    let mut shown = |action: &str| {
+        rig.after("TEST_ACTION", &json!({ "action": action }).to_string());
+        rig.pump();
+        let shown = rig.storage("FriendCodes")["shown"].clone();
+        assert_valid_ui_node(&shown["body"], "FriendCodes");
+        assert_eq!(shown["footer"][1]["disabled"], false);
+        shown
+    };
+    let first = shown("copy:first");
+    assert!(
+        first["body"]
+            .to_string()
+            .contains("Expires <t:1767225600:R> • 1/5 uses")
+    );
+    assert_eq!(*COPIED.lock().unwrap(), ["https://discord.gg/first"]);
+    let both = shown("create")["body"].to_string();
+    assert!(both.contains("first") && both.contains("Never expires • 0/∞ uses"));
+    let none = shown("revoke");
+    assert!(
+        none["body"]
+            .to_string()
+            .contains("You don't have any friend codes yet.")
+    );
+    assert_eq!(none["footer"][0]["disabled"], true);
+    assert!(codes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn copy_status_urls_reads_stream_links_and_looks_up_button_links() {
+    static COPIED: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+    COPIED.lock().unwrap().clear();
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    plugins::natives::register("copyToClipboard", |args| {
+        COPIED.lock().unwrap().push(args[0].clone());
+        Ok(json!(true))
+    });
+    crate::api::rest::set_test_mock(Some(|req: &Value| {
+        assert_eq!(req["path"], "/users/1/sessions/s1/activities/42/metadata");
+        mocked(200, br#"{"button_urls":["https://a.example/","https://b.example/"]}"#)
+    }));
+    let presence =
+        |activities: Value| json!({ "user": { "id": "1" }, "status": "online", "activities": activities }).to_string();
+    rig.builtin("CopyStatusUrls");
+    let open = |rig: &mut Rig| {
+        let menu = json!({
+            "navId": "user-context", "userId": "1", "answers": {},
+            "rows": [{ "owner": "CopyStatusUrls", "target": "user-context", "id": "copy-status-urls" }],
+        });
+        let Some(Verdict::Replace(data)) = rig.before(crate::plugin_api::context_menu::OPEN_EVENT, &menu.to_string())
+        else {
+            panic!("CopyStatusUrls did not answer");
+        };
+        serde_json::from_str::<Value>(&data).unwrap()["answers"]["CopyStatusUrls"]["copy-status-urls"].clone()
+    };
+    crate::api::state::ingest("PRESENCE_UPDATE", &presence(json!([{ "name": "No links", "type": 0 }])));
+    assert!(open(&mut rig).is_null());
+
+    crate::api::state::ingest(
+        "PRESENCE_UPDATE",
+        &presence(json!([
+            { "name": "Twitch", "type": 1, "url": "https://twitch.tv/nobody" },
+            { "name": "Game", "type": 0, "application_id": "42", "session_id": "s1", "buttons": ["Site", "Join"] },
+        ])),
+    );
+    let rows: Vec<Value> = open(&mut rig)["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["label"].clone())
+        .collect();
+    assert_eq!(rows, ["Twitch", "Game: Site", "Game: Join"]);
+    for id in ["copy-status-url-0", "copy-status-url-1-1"] {
+        rig.click(
+            "context_menu",
+            "CopyStatusUrls",
+            id,
+            json!({ "target": "user-context", "userId": "1" }),
+        );
+        rig.pump();
+    }
+    assert_eq!(
+        *COPIED.lock().unwrap(),
+        ["https://twitch.tv/nobody", "https://b.example/"]
+    );
+    crate::api::state::reset();
+}
+
+#[test]
+fn whos_watching_shows_the_viewers_of_your_own_stream_only_while_it_runs() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::state::ingest(
+        "READY",
+        &json!({
+            "user": { "id": "848339671629299742", "username": "thororen" },
+            "users": [{ "id": "1", "username": "nobody" }]
+        })
+        .to_string(),
+    );
+    let tooltip = || {
+        crate::plugin_api::extensions::visible_for_slot("user_area")
+            .into_iter()
+            .find(|entry| entry.owner == "WhosWatching")
+            .map(|entry| entry.meta["tooltip"].clone())
+    };
+    let own = "guild:2:3:848339671629299742";
+    rig.builtin("WhosWatching");
+    rig.after(
+        "STREAM_CREATE",
+        r#"{"stream_key":"guild:2:3:1","viewer_ids":["848339671629299742"]}"#,
+    );
+    assert_eq!(tooltip(), None);
+    rig.after(
+        "STREAM_CREATE",
+        &json!({ "stream_key": own, "viewer_ids": [] }).to_string(),
+    );
+    assert_eq!(tooltip(), Some(json!("No spectators")));
+    rig.after(
+        "STREAM_UPDATE",
+        &json!({ "stream_key": own, "viewer_ids": ["1"] }).to_string(),
+    );
+    assert_eq!(tooltip(), Some(json!("1 watching: nobody")));
+    rig.after("STREAM_DELETE", r#"{"stream_key":"guild:2:3:1"}"#);
+    assert_eq!(tooltip(), Some(json!("1 watching: nobody")));
+    rig.after("STREAM_DELETE", &json!({ "stream_key": own }).to_string());
+    assert_eq!(tooltip(), None);
+    crate::api::state::reset();
+}
+
+#[test]
+fn petpet_uploads_a_ten_frame_gif_of_the_users_avatar() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::state::ingest(
+        "READY",
+        &json!({
+            "user": { "id": "848339671629299742", "username": "thororen" },
+            "users": [{ "id": "1", "username": "nobody", "avatar": "abc" }]
+        })
+        .to_string(),
+    );
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let calls = std::sync::Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = calls.clone();
+    crate::api::rest::set_test_mock(Some(move |req: &Value| {
+        sink.lock().unwrap().push(req.clone());
+        match req["path"].as_str().unwrap() {
+            "/channels/3/attachments" => mocked(
+                200,
+                br#"{"attachments":[{"id":0,"upload_url":"https://upload.example/x","upload_filename":"up/petpet.gif"}]}"#,
+            ),
+            path if path.contains("/avatars/") || path.contains("/frames/pet") => mocked(200, &png),
+            _ => mocked(200, b"{}"),
+        }
+    }));
+    rig.builtin("PetPet");
+    let send = json!({ "channelId": "3", "content": "/petpet user:<@1> resolution:32", "nonce": "1" });
+    assert!(matches!(
+        rig.before("equicord:send", &send.to_string()),
+        Some(Verdict::Drop)
+    ));
+    rig.engine.fire_all_timers();
+    let sent = |path: &str| calls.lock().unwrap().iter().find(|call| call["path"] == path).cloned();
+    while sent("/channels/3/messages").is_none() {
+        let task = rig
+            .tasks
+            .recv_timeout(Duration::from_secs(10))
+            .expect("petpet went quiet before it sent the message");
+        rig.engine.handle(task);
+    }
+    let upload = sent("https://upload.example/x").unwrap();
+    let gif = b64_decode(upload["bodyBase64"].as_str().unwrap());
+    let reserved = sent("/channels/3/attachments").unwrap();
+    assert_eq!(reserved["body"]["files"][0]["file_size"], json!(gif.len()));
+    let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(gif)).unwrap();
+    let frames = image::AnimationDecoder::into_frames(decoder).collect_frames().unwrap();
+    assert_eq!(frames.len(), 10);
+    for frame in frames {
+        assert_eq!(frame.buffer().dimensions(), (32, 32));
+        assert_eq!(frame.delay().numer_denom_ms(), (20, 1));
+    }
+    let message = sent("/channels/3/messages").unwrap();
+    assert_eq!(
+        message["body"]["attachments"],
+        json!([{ "id": "0", "filename": "petpet.gif", "uploaded_filename": "up/petpet.gif" }])
+    );
+    crate::api::state::reset();
+}
