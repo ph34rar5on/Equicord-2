@@ -859,9 +859,9 @@ fn tile(g: &Gpui, entry: &Value, kind: &str, index: usize) -> Div {
     let row = g.child(row, pick_area(remove_size + 3.0, size, size - remove_size - 3.0));
     let glyph = g.hover_icon("icons/XSmall.svg", if kind == "emoji" { 8.0 } else { 12.0 }, TEXT, TEXT);
     let remove = g.slot_glyph_button_owned(
-        "expression-remove-favourite",
+        "expression-remove-favorite",
         &format!("remove:{id}"),
-        "Remove favourite",
+        "Remove favorite",
         glyph,
         remove_size,
         4.0,
@@ -970,7 +970,7 @@ fn content(g: &Gpui, extension: &ExtensionEntry, grid_width: f32) -> Div {
         section = g.child(
             section,
             if count == 0 {
-                g.style(g.text("No favourites yet", 12.0, 400.0, MUTED), |s| {
+                g.style(g.text("No favorites yet", 12.0, 400.0, MUTED), |s| {
                     s.px::<1>(s.layout.size + 8, LABEL_HEIGHT);
                 })
             } else {
@@ -982,7 +982,7 @@ fn content(g: &Gpui, extension: &ExtensionEntry, grid_width: f32) -> Div {
     if filters == 0 {
         sections = g.child(
             sections,
-            g.text("Choose a filter to show your favourites", 12.0, 400.0, MUTED),
+            g.text("Choose a filter to show your favorites", 12.0, 400.0, MUTED),
         );
     }
     content_height += (section_count as f32 - 1.0).max(0.0) * SECTION_GAP;
@@ -1064,7 +1064,7 @@ unsafe fn add_tab(row: *mut Div) -> Option<Div> {
         .then(|| extensions::visible_for_slot(SLOT).into_iter().next())
         .flatten();
     let entry = extension?;
-    let label = entry.meta["label"].as_str().unwrap_or("Favourite Anything");
+    let label = entry.meta["label"].as_str().unwrap_or("Favorite Anything");
     // SAFETY: this conversion consumes the caller's completed navigation Div.
     let parent = unsafe { row.read() };
     let g = Gpui;

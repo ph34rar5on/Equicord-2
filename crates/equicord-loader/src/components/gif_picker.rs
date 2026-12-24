@@ -204,7 +204,7 @@ fn home(g: &Gpui, data: &Value) -> Div {
     });
     let favorites_cover = source(&data["categories"][1]["src"]);
     for (name, action, src) in [
-        ("Favourites", "favorites", favorites_cover),
+        ("Favorites", "favorites", favorites_cover),
         ("Trending GIFs", "trending", source(&data["trendingPreview"])),
     ] {
         grid = g.child(grid, tile(g, g.text(name, 12.0, 600.0, TEXT), src, 88.0, action, false));

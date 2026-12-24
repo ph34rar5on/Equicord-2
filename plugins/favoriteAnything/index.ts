@@ -305,7 +305,7 @@ definePlugin({
                 },
             }),
             addExpressionPickerButton(PICKER_ID, {
-                label: "Favourite Anything",
+                label: "Favorite Anything",
                 onAction: onPickerAction,
             }),
         );
