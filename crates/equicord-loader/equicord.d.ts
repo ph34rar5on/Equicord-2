@@ -763,12 +763,13 @@ declare namespace Equicord {
     }
 
     /** A key going down or up in a focused Phoenix window. A before handler of "equicord:keydown" that returns false
-     * keeps the key from Phoenix, so a text input does not type it either. Windows and Linux x64 only. */
+     * keeps the key from Phoenix, so a text input does not type it either. */
     interface KeyEvent extends Modifiers {
         /** GPUI's lowercase name: "k", "1", "f9", "escape", "enter", "space", "backspace", "up", "pageup". */
         key: string;
         /** The text the key types with the held modifiers, like "K" for shift+k. */
         keyChar: string | null;
+        /** Windows and Linux x64 only, null elsewhere. */
         textInputFocused?: boolean | null;
         /** Only on "equicord:keydown". True for an auto repeat. */
         repeat?: boolean;

@@ -11240,6 +11240,53 @@ fn profile_sections_render_per_user_and_side_in_priority_order() {
 }
 
 #[test]
+fn keyboard_navigation_and_theme_switching_keep_their_shortcuts_from_phoenix() {
+    static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut rig = Rig::new();
+    plugins::natives::register("showToast", |args| {
+        TOASTS
+            .lock()
+            .unwrap()
+            .push(args[0].as_str().ok_or("expected a string")?.to_owned());
+        Ok(Value::Null)
+    });
+    settings_model::put(
+        "themeLinks",
+        json!(["https://example.invalid/a.css", "https://example.invalid/b.css"]),
+    );
+    settings_model::put("enabledThemeLinks", json!([]));
+    settings_model::set("plugins.QuickThemeSwitcher.includeLocal", false);
+    rig.builtin("KeyboardNavigation");
+    rig.builtin("QuickThemeSwitcher");
+    rig.pump();
+    let mac = cfg!(target_os = "macos");
+    let key = |key: &str, ctrl: bool, meta: bool, shift: bool| {
+        json!({ "key": key, "keyChar": null, "ctrl": ctrl, "alt": false, "shift": shift, "meta": meta, "repeat": false })
+            .to_string()
+    };
+    let mut dropped = |data: String| matches!(rig.before("equicord:keydown", &data), Some(Verdict::Drop));
+
+    assert!(!dropped(key("p", true, false, false)));
+    assert!(dropped(key("p", true, false, true)));
+
+    assert!(!dropped(key("right", !mac, mac, false)));
+    assert!(dropped(key("right", !mac, mac, true)));
+    assert_eq!(
+        settings_model::value("enabledThemeLinks"),
+        Some(json!(["https://example.invalid/b.css"]))
+    );
+    assert!(dropped(key("down", !mac, mac, true)));
+    assert_eq!(settings_model::value("enabledThemeLinks"), Some(json!([])));
+
+    // Alt arrives as a change of the held modifiers, not as a key.
+    rig.after(
+        "equicord:modifiers",
+        &json!({ "ctrl": !mac, "alt": true, "shift": true, "meta": mac }).to_string(),
+    );
+    assert_eq!(*TOASTS.lock().unwrap(), ["Reloaded 2 themes"]);
+}
+
+#[test]
 fn a_keybind_takes_its_key_from_phoenix_with_dom_key_names() {
     static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut rig = Rig::new();

@@ -449,9 +449,10 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
         let name = match kind {
             KEY_DOWN => "equicord:keydown",
             KEY_UP => "equicord:keyup",
+            MODIFIERS_CHANGED => "equicord:modifiers",
             _ => return original(window, event, cx),
         };
-        if !crate::api::gateway::has_after(name) {
+        if !crate::api::gateway::has_before(name) && !crate::api::gateway::has_after(name) {
             return original(window, event, cx);
         }
     }
@@ -545,10 +546,6 @@ extern "Rust" fn dispatch_event_detour<const KEYBOARD_ONLY: bool>(
             }
             data["repeat"] = (event.add(0x40).read() != 0).into();
             let data = data.to_string();
-            if KEYBOARD_ONLY {
-                gateway::emit("equicord:keydown", &data);
-                return false;
-            }
             let verdict = gateway::local("equicord:keydown", data.clone());
             gateway::emit("equicord:keydown", &data);
             matches!(verdict, Some(Verdict::Drop))
@@ -671,7 +668,7 @@ pub(crate) fn install_keyboard(image: &Image) -> String {
     #[cfg(all(windows, target_arch = "x86_64"))]
     let entry = locate_dispatch_event(image).and_then(|at| x86_entry(image, at, 3));
     #[cfg(any(target_os = "macos", target_arch = "aarch64"))]
-    let entry = passive_keyboard_entry(image);
+    let entry = keyboard_entry(image);
     let target = match entry {
         Ok(at) => at,
         Err(error) => return format!("{label}: {error}"),
@@ -742,7 +739,7 @@ pub fn install(image: &Image) -> String {
 }
 
 #[cfg(any(test, target_os = "macos", target_arch = "aarch64"))]
-fn passive_keyboard_entry(image: &Image) -> Result<usize, String> {
+fn keyboard_entry(image: &Image) -> Result<usize, String> {
     use crate::utils::arm64::{self, Ins};
     use crate::utils::ops::{self, Op, Operand, Reg, Target};
 
@@ -865,11 +862,75 @@ mod tests {
     }
 
     #[test]
+    fn a_prevented_keydown_never_reaches_phoenix_where_only_the_keyboard_is_hooked() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::api::gateway::{self, Owner, Verdict};
+
+        static REACHED: AtomicUsize = AtomicUsize::new(0);
+        extern "Rust" fn original(_: *mut c_void, _: *const u8, _: *mut c_void) -> (bool, bool) {
+            REACHED.fetch_add(1, Ordering::AcqRel);
+            (true, false)
+        }
+        fn key_event(kind: u32, key: &'static str) -> [u64; 9] {
+            let mut event = [0; 9];
+            event[0] = u64::from(kind);
+            event[1] = key.len() as u64;
+            event[2] = key.as_ptr() as u64;
+            event[3] = key.len() as u64;
+            event[4] = u64::MAX;
+            // Control, alt, shift and command, one byte each.
+            event[7] = u64::from_le_bytes([0, 0, 1, 1, 0, 0, 0, 0]);
+            event
+        }
+        let saved = DISPATCH_EVENT_TRAMP.swap(original as *const () as usize, Ordering::AcqRel);
+        let owner = Owner::new();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let seen = held.clone();
+        let entries = [
+            gateway::before(owner, "equicord:keydown", |_, data| {
+                let data: serde_json::Value = serde_json::from_str(data).unwrap();
+                if data["key"] == "test-p" && data["meta"] == true && data["shift"] == true && data["ctrl"] == false {
+                    Verdict::Drop
+                } else {
+                    Verdict::Pass
+                }
+            }),
+            gateway::after(owner, "equicord:modifiers", move |_, data| {
+                seen.lock().unwrap().push(data.to_owned());
+            }),
+        ];
+        let mut window = [0_u64; 1];
+        let mut send = |event: &[u64; 9]| {
+            dispatch_event_detour::<true>(window.as_mut_ptr().cast(), event.as_ptr().cast(), std::ptr::null_mut())
+        };
+        let prevented = send(&key_event(KEY_DOWN, "test-p"));
+        let reached_by_prevented = REACHED.load(Ordering::Acquire);
+        let passed = send(&key_event(KEY_DOWN, "test-q"));
+        // The modifiers of a modifiers_changed start at 0x04.
+        let mut modifiers = [0; 9];
+        modifiers[0] = u64::from(MODIFIERS_CHANGED) | 1 << 40;
+        let changed = send(&modifiers);
+        for entry in entries {
+            gateway::remove(entry);
+        }
+        DISPATCH_EVENT_TRAMP.store(saved, Ordering::Release);
+
+        assert_eq!((prevented, reached_by_prevented), ((false, true), 0));
+        assert_eq!((passed, changed), ((true, false), (true, false)));
+        assert_eq!(REACHED.load(Ordering::Acquire), 2);
+        assert_eq!(
+            *held.lock().unwrap(),
+            [r#"{"alt":true,"ctrl":false,"meta":false,"shift":false}"#]
+        );
+    }
+
+    #[test]
     fn locates_mac_keyboard() {
         let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_MACHO") else {
             return;
         };
-        let entry = passive_keyboard_entry(&image).unwrap();
+        let entry = keyboard_entry(&image).unwrap();
         crate::utils::pins::Pins::open(&image, "mac_keyboard").address("dispatch_event", entry);
     }
 
@@ -891,7 +952,7 @@ mod tests {
                 continue;
             };
             if image.arm64 {
-                let entry = passive_keyboard_entry(&image).unwrap();
+                let entry = keyboard_entry(&image).unwrap();
                 Pins::open(&image, "middle_click_tweaks").address("dispatch_event", entry);
                 continue;
             }

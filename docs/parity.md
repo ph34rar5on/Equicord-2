@@ -69,7 +69,7 @@ advancedPermissions, altKrispSwitch, alwaysExpandProfiles, alwaysExpandRoles, an
 | cleanChannelName | the channel settings show the cleaned name while editing (saving keeps the original name unless you change it), Keep Original Name and ignoredChannels apply live only to channels whose payload came this session, the others at their next update |
 | clientSideBlock | messages loaded from history are not filtered (only gateway events), hideVc drops the blocked users voice state instead of hiding the channel, blocked message count bar and mutual friends list not filtered |
 | clipsEnhancements | extra clip durations, resolutions and framerates not added to clips settings, Clips settings link only shows a toast; RPC tagging is applied at upload time (unclear Phoenix uploads carry is_clip) |
-| commandPalette | the hotkeys and arrow keys need a cancellable keydown, so on macOS and arm64 the palette cannot be opened with the keyboard |
+| commandPalette | the hotkeys and arrow keys need a live check on macOS and arm64 |
 | consoleShortcuts | channel, channelId, guild, guildId, messages follow the last gateway MESSAGE_CREATE or sent message instead of the selected channel (SelectedChannelStore unused); no find/findByProps/findStore/wp helpers, reload, restart, setExperiment, preEnable, fakeRender, testPatch, canonicalize helpers, switchBranch |
 | contentWarning | uses spoiler markup on live MESSAGE_CREATE/UPDATE only, so loaded history is not blurred; hover reveal and onClick setting not implemented (onClick never read); embeds and attachments of flagged messages not blurred |
 | copyEmojiMarkdown | only cached custom emoji with a dynamic Copy Emoji ID row work. Unicode emoji and other picker layouts are missing |
@@ -123,7 +123,7 @@ advancedPermissions, altKrispSwitch, alwaysExpandProfiles, alwaysExpandRoles, an
 | iRememberYou | users are kept in a flat list with only their last server instead of grouped per server; no avatars, click to open profile or View Profile item; capped at 1500 users so older entries are dropped; list lives in plugin settings instead of its own settings tab |
 | jumpToTop | jumps by opening a discord:// link through the OS handler, which on Windows and Linux may open normal Discord instead of navigating Phoenix (unclear); button still shows on forum posts and only errors when clicked |
 | keepCurrentChannel | does not navigate back automatically, only shows a notice whose Jump button opens a discord:// link through the OS handler (unclear if it reaches Phoenix); current channel is guessed from REST requests instead of channel selection; account switch still goes home |
-| keyboardNavigation | six commands of the palette only, no plugin supplied actions; the hotkey needs a cancellable keydown, so it does nothing on macOS and arm64 |
+| keyboardNavigation | six commands of the palette only, no plugin supplied actions; the hotkey needs a live check on macOS and arm64 |
 | keywordNotify | no Keywords tab in the inbox popout, the match log is a text list in plugin settings instead of rendered messages; jump from the log goes through a link (unclear) |
 | lastActive | Check channel, thread and user menu labels on hover and at rest for `#aa6746` |
 | limitlessScreenshare | only unlocks the stream quality check; no resolution or FPS slider and no custom presets in the stream option or stream settings menus, so maxFPS, maxResolution, roundResolution and the preset lists are edited but never used |
@@ -166,7 +166,7 @@ advancedPermissions, altKrispSwitch, alwaysExpandProfiles, alwaysExpandRoles, an
 | platformIndicators | icons in messages and profiles have no tooltip, colorMobileIndicator does not make the avatar mobile status follow the user status |
 | previewMessage | no attachment preview, the button follows the chat input that changed last rather than each one |
 | questify | no Quests page changes (tile colors, reordering, tile context menu, saved filters and sort); declared but not read: questButtonMiddleClickAction, makeMobileVideoQuestsDesktopCompatible, preventVideoQuestsPausing, resumeInterruptedQuests, autoCompleteQuestCombinations, hideNonAutoCompletableQuests, newExcludedQuestAlertSound and volume |
-| quickThemeSwitcher | the shortcuts need a cancellable keydown, so they do nothing on macOS and arm64 |
+| quickThemeSwitcher | the shortcuts need a live check on macOS and arm64 |
 | randomVoice | autoStream not read (no screen share on join), no right-click menu on the button (servers, state filters, join settings, parameters), autoCamera only sets self_video in the gateway payload so camera start is unclear, keybinds require Windows or Linux x64 and unmodified binds require known text focus state |
 | recentDMSwitcher | no Alt+Tab style overlay (default visualStyle), overlayMode, overlayRowLength, overlayShowAvatars and toastDurationMs not read |
 | relationshipNotifier | roles setting and lost-role notifications missing, clicking a friend notification does not open the user profile |

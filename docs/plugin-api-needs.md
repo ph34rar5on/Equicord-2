@@ -29,7 +29,7 @@ Covers the 120 upstream plugins that have no webpack patches. Their ports match 
 
 ### Input
 
-- On macOS, Windows arm64 and Linux arm64, key events are passive only. randomVoice and channelTabs need cancellable keydown and text focus on these platforms. keyboardNavigation, quickThemeSwitcher, quickReply and f8break have other blockers.
+- On macOS, Windows arm64 and Linux arm64, key events do not say whether a text input has focus. randomVoice and channelTabs need it there for shortcuts without a modifier. quickReply and f8break have other blockers.
 - Message targets on mouse up and aux click events: messageClickActions
 
 ### Composer
@@ -76,8 +76,6 @@ Covers the 120 upstream plugins that have no webpack patches. Their ports match 
 | Draw in the image viewer and media players | betterAudioPlayer, imageFilename, imageZoom, mediaPlaybackSpeed |
 | Drag and drop | dragFavoriteEmotes, dragify |
 | Read and set the reply target | quickReply |
-
-On macOS and arm64 a keydown listener that is not passive never runs, so commandPalette, keyboardNavigation and quickThemeSwitcher have no shortcuts there.
 
 ## Not ported
 
