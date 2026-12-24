@@ -772,6 +772,10 @@ unsafe fn eq_call_pair(arg: *const [u64; 2], target: usize, out: *mut [u64; 2]) 
     *out = [pair.0 as u64, pair.1 as u64];
 }
 
+fn profile_action(user: u64) -> ([usize; 3], &'static CallbackVtable) {
+    ([user as usize, 0, 0], &PROFILE_CALLBACK)
+}
+
 unsafe extern "C-unwind" fn on_profile(
     action: *const usize,
     _event: *const c_void,
@@ -1386,11 +1390,13 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_render_view_entry",
+    ".globl {eq_render_view_entry}",
     ".p2align 2",
-    "_eq_render_view_entry:",
+    "{eq_render_view_entry}:",
     "    mov x3, x8",
-    "    b _eq_render_view_arm64",
+    "    b {eq_render_view_arm64}",
+    eq_render_view_entry = sym eq_render_view_entry,
+    eq_render_view_arm64 = sym eq_render_view_arm64,
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -2039,8 +2045,6 @@ fn input_field_anchors(image: &Image) -> Result<(usize, usize, usize), String> {
     let [placeholder, drop, ..] = direct_calls(image, app_id, 0x40, false)?[..] else {
         return Err("app ID field setters missing".to_owned());
     };
-    // The perk ID field calls the constructor and value setter before setting that placeholder. On arm64 each crate
-    // keeps its own copy of the setter, the same size as the app ID field's.
     let size = |function: usize| image.function_bounds(function).map(|(start, end)| end - start);
     let mut fields: Vec<_> = image
         .find(b"Perk ID")
@@ -2048,8 +2052,21 @@ fn input_field_anchors(image: &Image) -> Result<(usize, usize, usize), String> {
         .flat_map(|literal| image.lea_refs(literal))
         .filter_map(|site| {
             let setter = *direct_calls(image, site, 0x28, false).ok()?.first()?;
-            if setter != placeholder && (!image.arm64 || size(setter) != size(placeholder)) {
-                return None;
+            if setter != placeholder {
+                let len = size(placeholder)?;
+                if size(setter)? != len {
+                    return None;
+                }
+                if !image.arm64 {
+                    let instructions = |at| {
+                        code(image, at, len)
+                            .ok()
+                            .map(|body| body.into_iter().map(|ins| ins.code()))
+                    };
+                    if !instructions(setter)?.eq(instructions(placeholder)?) {
+                        return None;
+                    }
+                }
             }
             let start = image.function_start(site)?;
             let calls = direct_calls(image, start, site - start, false).ok()?;
@@ -4148,6 +4165,12 @@ impl Gpui {
         Some(out)
     }
 
+    pub fn user_mention(&self, id: &'static str, name: &str, user: u64) -> Option<Div> {
+        PROFILE.get()?;
+        let (action, callback) = profile_action(user);
+        Some(self.any_button(self.div(), id, &format!("@{name}"), 1, action, callback))
+    }
+
     // Shows the user's name as a tooltip and opens their profile on click.
     pub fn profile_button(&self, parent: impl FnOnce() -> Div, id: &'static str, text: &str, user: u64) -> Option<Div> {
         let &(tooltip, position) = TOOLTIP.get()?;
@@ -4192,11 +4215,8 @@ impl Gpui {
             button.0[position] = 0;
             button.0[builders.button_variant] = 3;
             button.0[controls.button_scale] = 1;
-            self.callback(
-                button.0.as_mut_ptr().add(builders.button_click),
-                [user as usize, 0, 0],
-                &PROFILE_CALLBACK,
-            );
+            let (action, callback) = profile_action(user);
+            self.callback(button.0.as_mut_ptr().add(builders.button_click), action, callback);
             let mut parent = parent();
             #[cfg(not(target_arch = "aarch64"))]
             {
@@ -5032,6 +5052,13 @@ mod tests {
                 entities: 0x28
             })
         );
+    }
+
+    #[test]
+    fn profile_click_keeps_the_full_user_id() {
+        let (action, callback) = profile_action(1_000_000_000_000_000_003);
+        assert_eq!(action[0], 1_000_000_000_000_000_003);
+        assert_eq!(callback.call, on_profile as *const c_void);
     }
 
     #[test]

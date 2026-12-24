@@ -21,11 +21,11 @@ const MAX_PRESENCES: usize = 2048;
 const MAX_CHANNELS_TRACKED: usize = 128;
 const MAX_MESSAGES_PER_CHANNEL: usize = 100;
 const MAX_PHOENIX_MESSAGES: usize = 256;
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 const MAX_HISTORY_MESSAGES: usize = 256;
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 const HISTORY_READ_INTERVAL: Duration = Duration::from_secs(4);
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 const MAX_HISTORY_REQUESTS: usize = 128;
 const MAX_GUILD_MEMBERS: usize = 200;
 const MAX_MESSAGE_OVERRIDES: usize = 4096;
@@ -127,21 +127,21 @@ struct ClientState {
     message_channel_order: VecDeque<String>,
     history: VecDeque<(String, CachedMessage)>,
     history_read: Option<HistoryRead>,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     history_read_started: Option<Instant>,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     history_queue: VecDeque<(u64, u64)>,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     history_worker: Option<Instant>,
 }
 
 struct HistoryRead {
     channel: String,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     started: Instant,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     message: u64,
-    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
     changed: HashMap<String, Option<Map<String, Value>>>,
     stale: bool,
 }
@@ -191,11 +191,11 @@ impl Default for ClientState {
             message_channel_order: VecDeque::new(),
             history: VecDeque::new(),
             history_read: None,
-            #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
             history_read_started: None,
-            #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
             history_queue: VecDeque::new(),
-            #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
             history_worker: None,
         }
     }
@@ -228,7 +228,7 @@ impl ClientState {
         self.messages.remove(channel);
         self.message_channel_order.retain(|id| id != channel);
         self.history.retain(|(id, _)| id != channel);
-        #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
         if let Ok(channel) = channel.parse::<u64>() {
             self.history_queue.retain(|&(id, _)| id != channel);
         }
@@ -236,7 +236,7 @@ impl ClientState {
     }
 
     fn update_history_read(&mut self, channel: &str, message: &str, fields: Option<&Map<String, Value>>) {
-        #[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
         {
             if fields.is_none()
                 && let (Ok(channel), Ok(message)) = (channel.parse::<u64>(), message.parse::<u64>())
@@ -271,7 +271,7 @@ impl ClientState {
                 read.changed.insert(message.to_owned(), None);
             }
         }
-        #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test)))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux", test)))]
         let _ = (channel, message, fields);
     }
 
@@ -328,6 +328,7 @@ pub fn interested(event: &str) -> bool {
             | "GUILD_CREATE"
             | "GUILD_UPDATE"
             | "GUILD_DELETE"
+            | "GUILD_EMOJIS_UPDATE"
             | "GUILD_ROLE_CREATE"
             | "GUILD_ROLE_UPDATE"
             | "GUILD_ROLE_DELETE"
@@ -813,6 +814,16 @@ pub fn ingest(event: &str, data_json: &str) {
                 }
             }
         }
+        "GUILD_EMOJIS_UPDATE" => {
+            if let Some(gid) = data["guild_id"].as_str()
+                && data["emojis"].is_array()
+                && let Some(raw) = state.guilds.get_mut(gid)
+                && let Ok(mut guild) = serde_json::from_str::<Value>(raw)
+            {
+                guild["emojis"] = data["emojis"].clone();
+                *raw = compact(&guild);
+            }
+        }
         "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
             if let (Some(gid), Some(role)) = (data.get("guild_id").and_then(Value::as_str), data.get("role"))
                 && let Some(raw) = state.guilds.get_mut(gid)
@@ -1274,7 +1285,7 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
             profiles
                 .into_iter()
                 .filter(|entry| entry["key"][0] == arg1 && guild.is_none_or(|guild| entry["key"][1] == guild))
-                .max_by_key(|entry| (entry["key"][1].is_null(), entry["fetched_at_ms"].as_u64()))
+                .max_by_key(|entry| entry["fetched_at_ms"].as_u64())
                 .map_or_else(|| "null".to_owned(), |mut entry| entry["value"].take().to_string())
         }
         _ => "null".to_owned(),
@@ -1496,7 +1507,7 @@ fn record_message_page(body: &str) {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn queue_history_read(channel: u64, message: u64, now: Instant) -> Option<Instant> {
     let channel_id = channel.to_string();
     let mut worker = None;
@@ -1523,7 +1534,7 @@ fn queue_history_read(channel: u64, message: u64, now: Instant) -> Option<Instan
     worker
 }
 
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 enum HistoryWork {
     Read {
         channel: u64,
@@ -1534,7 +1545,7 @@ enum HistoryWork {
     Done,
 }
 
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn next_history_read(worker: Instant, active_channel: u64, now: Instant) -> HistoryWork {
     let mut work = HistoryWork::Done;
     with_state_mut(|state| {
@@ -1575,7 +1586,7 @@ fn next_history_read(worker: Instant, active_channel: u64, now: Instant) -> Hist
     work
 }
 
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn finish_history_read(started: Instant, page: Option<Vec<Value>>) {
     let mut redraw = false;
     with_state_mut(|state| {
@@ -1623,10 +1634,7 @@ fn finish_history_read(started: Instant, page: Option<Vec<Value>>) {
 
 // Only rows rendered in the active timeline can start a read, and one page
 // warms nearby rows at once. Older pages do not evict the recent message list.
-#[cfg(all(
-    not(test),
-    any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
-))]
+#[cfg(all(not(test), any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn hydrate_accessory_history(channel: u64, message: u64) {
     if channel != crate::plugin_api::extensions::live_context().channel_id
         || !crate::plugin_api::extensions::is_snowflake(channel)
@@ -1643,7 +1651,10 @@ pub(crate) fn hydrate_accessory_history(channel: u64, message: u64) {
         .spawn(move || {
             loop {
                 let mut active = crate::plugin_api::extensions::live_context().channel_id;
-                if !crate::plugin_api::extensions::has_visible_slot("message_accessory") {
+                if !["message_accessory", "message_decoration"]
+                    .into_iter()
+                    .any(crate::plugin_api::extensions::has_visible_slot)
+                {
                     active = 0;
                 }
                 match next_history_read(worker, active, Instant::now()) {

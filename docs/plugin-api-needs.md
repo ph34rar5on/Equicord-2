@@ -24,19 +24,18 @@ Covers the 120 upstream plugins that have no webpack patches. Their ports match 
 
 ### Context menus
 
-- Row label color (only default, brand, danger): lastActive
-- The clicked role, emoji, sticker, image or activity in the menu context: showRolesInChat, betterRoleContext, expressionManager, copyEmojiMarkdown
-- Text selection: replaceGoogleSearch
+- Verify LastActive label color (`#aa6746`) on channel, thread and user menus, including hover.
+- Verify activity and role settings targets, expressions without a dynamic Copy ID row and images without a Copy Attachment ID row: showRolesInChat, betterRoleContext, expressionManager, copyEmojiMarkdown
 
 ### Input
 
-- Whether a text input has focus (binds without a modifier are ignored): randomVoice, channelTabs number keys; key events are Windows only, which also limits toggleVideoBind. Still blocked for other reasons: keyboardNavigation, quickThemeSwitcher, quickReply, f8break
+- On macOS, Windows arm64 and Linux arm64, key events are passive only. randomVoice and channelTabs need cancellable keydown and text focus on these platforms. keyboardNavigation, quickThemeSwitcher, quickReply and f8break have other blockers.
 - Message targets on mouse up and aux click events: messageClickActions
 
 ### Composer
 
 - Read the uploads waiting in the composer: previewMessage
-- Pending reply: spotifyShareCommands, customCommands, quickReply
+- Read, set and clear the reply target and mention toggle before sending: quickReply
 - Async `onBeforeMessageSend` (the port cancels and resends): translate
 - Drop a cancelled send without leaving a failed message: messageBurst
 
@@ -44,7 +43,7 @@ Covers the 120 upstream plugins that have no webpack patches. Their ports match 
 
 - Add an attachment to the composer: petpet, quoter, sekaiStickers, remix, gifMaker
 - Replace files on upload, drop or paste: autoZipper
-- Canvas, image decode, GIF encode: petpet, quoter, sekaiStickers, remix, gifMaker
+- Custom fonts and arbitrary rotation for quoter and sekaiStickers. Brush paths, cropping and pointer input for remix. Google Fonts, speech bubbles and video frames for gifMaker.
 
 ### Voice
 
@@ -53,24 +52,14 @@ Covers the 120 upstream plugins that have no webpack patches. Their ports match 
 ### Client state and actions
 
 - Open the Quick Switcher: serverSearch
-- Local activity (op 3 replaces all activities): richPresence
-- List every plugin with its setting definitions: newPluginsManager
 - OAuth2 authorize modal: reviewDB, themeLibrary, streaks
 
 ### UI
 
-- Settings tab entries and opening one from the toolbox: iconViewer, startupTimings, themeLibrary
-- Settings nodes: color picker popout (the color node is a swatch and hex field), plugin card (newPluginsManager)
-- Modal nodes: selectable text and syntax colors in the code node (viewRaw), Phoenix's markdown renderer for mentions (serverInfo owner)
-- Badge style, badge context menu, invite modal: friendshipRanks, globalBadges
-- Full window overlay with cursor position: snowfall, cursorBuddy, partyMode
-- `chatBarButtonWrapper`: hideChatButtons
-- Async re-render of accessories and image icons on buttons: songLink
-
-### Audio
-
-- PCM mixing and pitch shift: animalese
-- Discord's soundpack list: customSounds
+- Navigate the full settings window from the toolbox. IconViewer and ThemeLibrary open their tabs in a GPUI modal. How to open an Equicord page through `user_settings::OpenUserSettings` remains unverified.
+- Allow text selection in viewRaw code blocks.
+- Verify live overlay rendering for snowfall, cursorBuddy and partyMode on Windows arm64, Linux arm64 and Intel Mac. Check cursor alignment, idle redraw and click-through.
+- Verify hideChatButtons on Linux and Windows arm64 in a running client. Both passed offline composer checks. Verify other native actions before suppressing the toggle.
 
 ## Not ported
 

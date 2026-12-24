@@ -11,7 +11,7 @@ use iced_x86::{
 use crate::utils::arguments;
 use crate::utils::arm64::{self, Addressing, Ins};
 use crate::utils::flow::{self, Holder, Returns, Value};
-use crate::utils::image::{Image, Slots, Survivors, choose};
+use crate::utils::image::{Callees, Image, Slots, Survivors, choose};
 use crate::utils::ops::{self, Compared, Flags, Insn, Mem, Op, Operand, Reg, Target};
 
 pub static BASICS: OnceLock<Basics> = OnceLock::new();
@@ -269,7 +269,20 @@ impl Raster {
             }
             let style_box = setter_field(image, width, limit)?;
             let secondary = setter_field(image, height, limit)?;
-            let extent = immediate(image, add, 2)?;
+            let extent = if image.arm64 && image.read(image.base, 2) == Some(b"MZ") {
+                let (_, end) = image.function_bounds(add).ok_or("Img add has no unwind info")?;
+                let copy = flow::walk(image, add, end.min(add + 0x150), |insn, state| match insn.op {
+                    Op::Call(Target::Direct(_)) => ControlFlow::Break([0, 1, 2].map(|n| state.argument(n))),
+                    Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Return => ControlFlow::Break([Value::Unknown; 3]),
+                    _ => ControlFlow::Continue(()),
+                });
+                let Some([Value::Stack(_), Value::Argument(1), Value::Constant(size)]) = copy else {
+                    return Err("Img copy missing".to_owned());
+                };
+                size as usize
+            } else {
+                immediate(image, add, 2)?
+            };
             if secondary != style_box || style_box + 8 > extent || extent > limit {
                 return Err("unsupported image layout".to_owned());
             }
@@ -288,6 +301,7 @@ impl Raster {
 
 #[derive(PartialEq)]
 pub struct SvgBuilders {
+    pub drawable: Option<usize>,
     pub new: usize,
     pub path: usize,
     pub into_any: usize,
@@ -321,9 +335,53 @@ impl SvgBuilders {
                 path: *path,
                 into_any: *into_any,
                 style_box,
+                drawable: Self::drawable(image, *into_any, size),
             })
         })
         .named("SVG builders")
+    }
+
+    fn drawable(image: &Image, into_any: usize, size: usize) -> Option<usize> {
+        let mut tables = HashSet::new();
+        for entry in std::iter::once(into_any).chain(image.callees(into_any, Callees::DIRECT_AND_SLOT_CALLS)) {
+            let Some((start, end)) = image.function_bounds(entry) else {
+                continue;
+            };
+            flow::walk_with_output::<()>(image, start, end, |insn, state| {
+                if let Op::Store { mem, src, size: 8, .. } = insn.op
+                    && state.address(mem, 0)
+                        == (Value::Offset {
+                            from: Holder::Output,
+                            offset: 16,
+                        })
+                    && let Value::Address(table) = state.operand(src)
+                    && image
+                        .read_uint(table + 8, 8)
+                        .is_some_and(|total| (size + 1..=size + 512).contains(&total))
+                    && let Some(layout) = super::surface_resolver::drawable_method(image, table, 4)
+                    && let Some((start, end)) = image.function_bounds(layout)
+                {
+                    let mut state_after_svg = false;
+                    flow::walk::<()>(image, start, end, |insn, state| {
+                        if let Op::Store { mem, size: 1, .. } = insn.op
+                            && state.address(mem, 0)
+                                == (Value::Offset {
+                                    from: Holder::Argument(0),
+                                    offset: size as i64,
+                                })
+                        {
+                            state_after_svg = true;
+                        }
+                        ControlFlow::Continue(())
+                    });
+                    if state_after_svg {
+                        tables.insert(table);
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+        }
+        (tables.len() == 1).then(|| tables.into_iter().next()).flatten()
     }
 }
 
@@ -331,6 +389,9 @@ impl SvgBuilders {
 pub struct Layout {
     pub size: usize,
     pub max_size: usize,
+    pub margin: Option<usize>,
+    pub flex_direction: Option<usize>,
+    pub align_self: Option<usize>,
     pub padding: usize,
     pub gap: usize,
     pub align_items: usize,
@@ -407,6 +468,9 @@ impl Layout {
         Ok(Self {
             size: at(b"size")?,
             max_size: at(b"max_size")?,
+            margin: fields.get(&b"margin"[..]).copied(),
+            flex_direction: fields.get(&b"flex_direction"[..]).copied(),
+            align_self: fields.get(&b"align_self"[..]).copied(),
             padding: at(b"padding")?,
             gap: at(b"gap")?,
             align_items: at(b"align_items")?,
@@ -456,6 +520,29 @@ pub fn abi(image: &Image) -> ([Register; 4], [Register; 4]) {
 fn decode<'a>(image: &'a Image, start: usize, len: usize) -> Result<Decoder<'a>, String> {
     let code = image.read(start, len).ok_or("GPUI code outside image")?;
     Ok(Decoder::with_ip(64, code, start as u64, DecoderOptions::NONE))
+}
+
+pub(super) fn unframed_entry(image: &Image, function: usize) -> usize {
+    if image.arm64 {
+        return function;
+    }
+    let Ok(mut code) = decode(image, function, 16) else {
+        return function;
+    };
+    let push = code.decode();
+    let frame = code.decode();
+    let pop = code.decode();
+    if push.code() == Code::Push_r64
+        && push.op0_register() == Register::RBP
+        && frame.mnemonic() == Mnemonic::Mov
+        && frame.op0_register() == Register::RBP
+        && frame.op1_register() == Register::RSP
+        && pop.code() == Code::Pop_r64
+        && pop.op0_register() == Register::RBP
+    {
+        return code.ip() as usize;
+    }
+    function
 }
 
 pub fn call_target(image: &Image, ins: &Instruction) -> Option<usize> {
@@ -552,6 +639,13 @@ pub(super) fn unwrap_arm64_call(image: &Image, caller: usize, mut target: usize)
             return None;
         }
         let insns = decode_arm64(image, target, 40).ok()?;
+        if let [(_, first), (_, second), (_, third), ..] = insns[..]
+            && let Some(dest) = arm64::veneer(first, second, third)
+            && image.read(image.base, 2) == Some(b"MZ")
+        {
+            target = dest;
+            continue;
+        }
         let mut followed = None;
         let mut mutates_mem = false;
         let mut uses_caller_frame = false;
@@ -1015,8 +1109,7 @@ pub fn install(image: &Image) -> Result<(), String> {
         .map_err(|_| "GPUI builders already located".to_owned())
 }
 
-pub(super) fn basics(image: &Image) -> Result<Basics, String> {
-    let sign_in = anchor(image, b"phoenix-updates-sign-in")?;
+pub(crate) fn settings_row_calls(image: &Image) -> Result<(usize, Vec<usize>), String> {
     let token = anchor(image, b"External token")?;
     let divs: Vec<usize> = image
         .locations_in_file(b"settings/user/phoenix.rs")
@@ -1031,7 +1124,12 @@ pub(super) fn basics(image: &Image) -> Result<Basics, String> {
                 .is_some_and(|(start, end)| divs.iter().any(|site| (start..end).contains(site)))
         })
         .ok_or("External token row builders missing")?;
-    let calls = direct_calls(image, row, 0x300, true)?;
+    Ok((row, direct_calls(image, row, 0x300, true)?))
+}
+
+pub(crate) fn basics(image: &Image) -> Result<Basics, String> {
+    let sign_in = anchor(image, b"phoenix-updates-sign-in")?;
+    let (row, calls) = settings_row_calls(image)?;
     let [
         div_new,
         _,
@@ -1074,7 +1172,7 @@ pub(super) fn basics(image: &Image) -> Result<Basics, String> {
                 };
                 if let Some((dst, at)) = address
                     && dst == formed
-                    && insn.at + 0x100 >= party
+                    && insn.at + 0x180 >= party
                 {
                     addresses.push((insn.at, at));
                 }
@@ -1082,12 +1180,51 @@ pub(super) fn basics(image: &Image) -> Result<Basics, String> {
             });
             addresses.into_iter().rev().find_map(|(site, at)| {
                 match direct_calls(image, site, party - site, false).ok()?.as_slice() {
-                    [new, flex, flex_col, ..] if new == div_new && flex == div_flex => Some((at, *flex_col)),
+                    [new, flex, flex_col, ..] if new == div_new => Some((at, (flex == div_flex).then_some(*flex_col))),
                     _ => None,
                 }
             })
         })
-        .ok_or("Party Mode row builders missing")?;
+        .or_else(|| {
+            flow::walk(image, row, row + 0x300, |insn, state| {
+                if callee(image, insn) == Some(*div_new)
+                    && let Value::Address(location) = state.value(formed)
+                {
+                    return ControlFlow::Break((location, None));
+                }
+                ControlFlow::Continue(())
+            })
+        })
+        .ok_or("Div source location missing")?;
+    let flex_col = if let Some(column) = flex_col {
+        column
+    } else {
+        let fields = Layout::fields(image, anchor(image, b"StyleRefinement")?)?;
+        let direction = *fields.get(&b"flex_direction"[..]).ok_or("flex_direction missing")?;
+        let mut checked = std::collections::HashSet::new();
+        super::modal::callers(image, *div_flex)
+            .into_iter()
+            .find_map(|site| {
+                let calls = direct_calls(image, site, 0x60, true).ok()?;
+                let [flex, column, ..] = calls.as_slice() else {
+                    return None;
+                };
+                if flex != div_flex || !checked.insert(*column) {
+                    return None;
+                }
+                let (start, end) = image.function_bounds(*column).filter(|&(start, _)| start == *column)?;
+                flow::walk(image, start, end.min(start + 0xc0), |insn, state| {
+                    if let Op::Store { mem, size: 1, src, .. } = insn.op
+                        && mem.accessed() == direction as i64
+                        && state.operand(src) == Value::Constant(1)
+                    {
+                        return ControlFlow::Break(*column);
+                    }
+                    ControlFlow::Continue(())
+                })
+            })
+            .ok_or("Div column builder missing")?
+    };
 
     let calls = direct_calls(image, *div_child, 0x80, true)?;
     let [into_any, push, ..] = calls.as_slice() else {
@@ -1178,7 +1315,6 @@ pub enum SectionView {
 
 pub struct Sidebar {
     pub render: usize,
-    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     pub view: SectionView,
     pub nav: usize,
     pub page_at: usize,
@@ -1481,13 +1617,12 @@ pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
 
     let (page_at, view) = match page_read(image, render, argument_after_output(image, 0)?) {
         Some(page_at) => (page_at, SectionView::Argument),
-        None if image.arm64 => return Err("settings active page field missing".to_owned()),
         None => {
             let mut views = Vec::new();
-            let call = flow::walk(image, render, render + 0x200, |insn, state| {
+            let call = flow::walk_with_output(image, render, render + 0x200, |insn, state| {
                 if let Op::Load { dst, mem, size: 8, .. } = insn.op
                     && let Value::Loaded {
-                        from: Holder::Argument(2),
+                        from: Holder::Argument(1),
                         offset,
                         size: 8,
                     } = state.load(mem, 0, 8)
@@ -1500,14 +1635,14 @@ pub fn sidebar(image: &Image, icons: &[&str]) -> Result<Sidebar, String> {
                 match (state.argument(0), state.argument(1)) {
                     (
                         Value::Loaded {
-                            from: Holder::Argument(2),
+                            from: Holder::Argument(1),
                             offset: window,
                             size: 8,
                         },
                         Value::Loaded {
                             from:
                                 Holder::Loaded {
-                                    from: flow::Root::Argument(2),
+                                    from: flow::Root::Argument(1),
                                     offset: cx,
                                 },
                             offset: 0,
@@ -2565,6 +2700,58 @@ pub fn mana_asset_loader(image: &Image) -> Result<usize, String> {
     asset_loader_for(image, b"lottie/OrbsEarnSpend.json", "mana")
 }
 
+fn callback_allocator(image: &Image, on_change: usize) -> Result<usize, String> {
+    // Each `__rust_alloc(size, align)` call follows a call to an empty shim. Older builds reach it through an
+    // `(align, size)` wrapper.
+    let empty = |function: usize| {
+        if image.arm64 {
+            decode_arm64(image, function, 4).is_ok_and(|code| matches!(code[..], [(_, Ins::Ret)]))
+        } else {
+            decode(image, unframed_entry(image, function), 1)
+                .is_ok_and(|mut code| code.decode().mnemonic() == Mnemonic::Ret)
+        }
+    };
+    let mut calls = direct_calls(image, on_change, 0x80, true)?;
+    if image.arm64
+        && image.read(image.base, 4) == Some(b"\x7fELF")
+        && let [prefix, candidate, ..] = calls[..]
+        && !empty(prefix)
+        && !empty(candidate)
+        && direct_calls(image, prefix, 0x60, true)?.is_empty()
+        && let Some(wrapper) = flow::walk_outlined(
+            image,
+            Returns::InRegister,
+            on_change,
+            on_change + 0x80,
+            |insn, state| {
+                if let Op::Call(Target::Direct(target)) = insn.op
+                    && state.argument(0) == Value::Constant(8)
+                    && let Value::Constant(size) = state.argument(1)
+                    && size >= 16
+                    && size.is_multiple_of(8)
+                {
+                    return ControlFlow::Break(target);
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        && candidate == wrapper
+    {
+        calls.remove(0);
+    }
+    if !calls.first().is_some_and(|&shim| empty(shim)) {
+        let wrapper = *calls.first().ok_or("GPUI callback allocator missing")?;
+        calls = direct_calls(image, wrapper, 0x60, true)?;
+    }
+    let [shim, allocate, ..] = calls[..] else {
+        return Err("GPUI callback allocator missing".to_owned());
+    };
+    if !empty(shim) {
+        return Err("GPUI callback allocator shim missing".to_owned());
+    }
+    Ok(allocate)
+}
+
 pub fn builders(image: &Image, basics: &Basics, switch: usize, button: usize, svg: usize) -> Result<Builders, String> {
     let switches = direct_calls(image, anchor(image, b"a11y-image-descriptions")?, 0x300, false)?;
     let into = switches.iter().position(|&call| {
@@ -2578,26 +2765,7 @@ pub fn builders(image: &Image, basics: &Basics, switch: usize, button: usize, sv
     if switch_size > switch {
         return Err("Image descriptions switch layout changed".to_owned());
     }
-    // Each `__rust_alloc(size, align)` call follows a call to an empty shim. Older builds reach it through an
-    // `(align, size)` wrapper.
-    let empty = |function: usize| {
-        if image.arm64 {
-            decode_arm64(image, function, 4).is_ok_and(|code| matches!(code[..], [(_, Ins::Ret)]))
-        } else {
-            decode(image, function, 1).is_ok_and(|mut code| code.decode().mnemonic() == Mnemonic::Ret)
-        }
-    };
-    let mut calls = direct_calls(image, *on_change, 0x80, true)?;
-    if !calls.first().is_some_and(|&shim| empty(shim)) {
-        let wrapper = *calls.first().ok_or("GPUI callback allocator missing")?;
-        calls = direct_calls(image, wrapper, 0x60, true)?;
-    }
-    let [shim, allocate, ..] = calls[..] else {
-        return Err("GPUI callback allocator missing".to_owned());
-    };
-    if !empty(shim) {
-        return Err("GPUI callback allocator shim missing".to_owned());
-    }
+    let allocate = callback_allocator(image, *on_change)?;
 
     let buttons = direct_calls(image, basics.sign_in, 0x1b0, false)?;
     let [button_new, after @ ..] = buttons.as_slice() else {
@@ -2617,8 +2785,12 @@ pub fn builders(image: &Image, basics: &Basics, switch: usize, button: usize, sv
         .ok_or("Updates sign-in has no unwind info")?;
     let abi = arguments::abi(image).map_err(|refusal| refusal.describe("Updates sign-in button variant"))?;
     let mut buffer = Value::Unknown;
-    let button_variant = flow::walk(image, start, basics.sign_in + 0x50, |insn, state| {
-        if insn.at >= basics.sign_in && buffer == Value::Unknown && callee(image, insn) == Some(*button_new) {
+    let end = basics.sign_in + 0x50;
+    let button_variant = flow::walk_outlined(image, Returns::InRegister, start, end, |insn, state| {
+        if (basics.sign_in..end).contains(&insn.at)
+            && buffer == Value::Unknown
+            && callee(image, insn) == Some(*button_new)
+        {
             buffer = state.value(flow::output_register(abi));
         }
         if let Op::Store {
@@ -3146,12 +3318,51 @@ mod tests {
         assert_eq!(row_last_section_tests(&decoded(0x1000, &other)), Vec::<usize>::new());
     }
 
+    #[test]
+    fn locates_windows_arm64_raster_builders() {
+        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        if !image.arm64 {
+            return;
+        }
+        let raster = Raster::resolve(&image, size_of::<super::super::Svg>()).unwrap();
+        assert_eq!(raster.last, RasterArg::App);
+        let mut pins = Pins::open(&image, "gpui.raster");
+        pins.address("construct", raster.construct);
+        pins.address("add", raster.add);
+        pins.pin("style_box_offset", Offset(raster.style_box));
+        pins.pin("source", raster.source.map(|at| Address(at - image.base)));
+        pins.address("asset_loader", asset_loader(&image).unwrap());
+    }
+
+    #[test]
+    fn locates_windows_arm64_div_style() {
+        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        if !image.arm64 {
+            return;
+        }
+        let basics = basics(&image).unwrap();
+        let (interactivity, style) =
+            super::super::surface_resolver::div_style_access(&image, basics.style_mut).unwrap();
+        let mut pins = Pins::open(&image, "gpui.div");
+        pins.address("new", basics.div_new);
+        pins.address("location", basics.location);
+        pins.address("style_mut", basics.style_mut);
+        pins.pin("interactivity_offset", Offset(interactivity));
+        pins.pin("style_offset", Offset(style));
+        pins.pin("children_offset", Offset(basics.children));
+    }
+
     fn located(variable: &str) -> Option<(Vec<u64>, Image, Builders)> {
         let (memory, image) = load(variable)?;
         let basics = basics(&image).unwrap();
         let builders = builders(&image, &basics, size_of::<super::super::Switch>(), 0x400, 0x600).unwrap();
         let sidebar = sidebar(&image, &SIDEBAR_ICONS).unwrap();
         let (svg, raster) = (builders.svg.as_ref().unwrap(), builders.raster.as_ref().unwrap());
+        assert!(svg.drawable.is_some(), "{variable}: SVG drawable unavailable");
         assert!(sidebar.last_native_page > 0 && sidebar.last_native_page < 100);
 
         let mut pins = Pins::open(&image, "gpui.builders");
@@ -3263,6 +3474,31 @@ mod tests {
         pins.addresses("icon_sites", s.icon_sites.iter().copied());
         drop(pins);
         Some((memory, image, builders))
+    }
+
+    #[test]
+    fn linux_arm64_switch_and_button_callbacks_share_the_allocator() {
+        let Some((_memory, image)) = load("EQUICORD_TEST_ELF") else {
+            return;
+        };
+        if !image.arm64 {
+            return;
+        }
+        let mut pins = Pins::open(&image, "gpui.callbacks");
+        let mut allocators = Vec::new();
+        for (anchor_name, count) in [("a11y-image-descriptions", 8), ("phoenix-updates-sign-in", 3)] {
+            let site = anchor(&image, anchor_name.as_bytes()).unwrap();
+            let mut found = direct_calls(&image, site, 0x300, false)
+                .unwrap()
+                .into_iter()
+                .take(count)
+                .filter(|&setter| callback_layout(&image, setter).is_ok())
+                .filter_map(|setter| callback_allocator(&image, setter).ok());
+            allocators.push(found.next().unwrap());
+            assert!(found.next().is_none());
+        }
+        assert_eq!(allocators[0], allocators[1]);
+        pins.address("allocate", allocators[0]);
     }
 
     #[test]

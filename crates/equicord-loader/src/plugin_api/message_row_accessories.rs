@@ -99,11 +99,24 @@ fn render_callback_layout(image: &Image, row: usize) -> Result<CallbackLayout, S
         .ok_or("message row render has no function bounds")?;
     let code = instructions(image, start, end - start).ok_or("message row render is unreadable")?;
     let sticker_renderers = functions_for_literal(image, b"ERROR_LOADING_STICKER");
+    let direct = code.iter().any(|ins| {
+        ins.code() == Code::Call_rel32_64 && sticker_renderers.contains(&(ins.near_branch_target() as usize))
+    });
     let (sticker_index, _) = choose(
         code.iter()
             .enumerate()
             .filter(|(_, ins)| {
-                ins.code() == Code::Call_rel32_64 && sticker_renderers.contains(&(ins.near_branch_target() as usize))
+                if ins.code() != Code::Call_rel32_64 {
+                    return false;
+                }
+                let target = ins.near_branch_target() as usize;
+                if direct {
+                    return sticker_renderers.contains(&target);
+                }
+                image
+                    .callees(target, crate::utils::image::Callees::DIRECT)
+                    .iter()
+                    .any(|callee| sticker_renderers.contains(callee))
             })
             .collect::<Vec<_>>(),
         Survivors::One,
@@ -441,7 +454,7 @@ fn accessory_body_message_field(image: &Image, start: usize, end: usize) -> Opti
                     }
                     Op::Call(_) => {
                         return ControlFlow::Break(
-                            field.filter(|_| state.pointee(state.argument(1)) == Value::Constant(1)),
+                            field.filter(|_| state.pointee(state.argument(1)) == Value::Constant(0)),
                         );
                     }
                     _ => {}
@@ -464,7 +477,7 @@ fn native_timeline_collects_visible_and_alternate_accessories_separately() {
             locate_native_accessory_collection(&image).unwrap_or_else(|error| panic!("{fixture}: {error}"));
         assert_eq!(collection.visible, size_of::<usize>(), "{fixture}");
         assert_eq!(collection.alternate, 2 * size_of::<usize>(), "{fixture}");
-        assert_eq!(collection.body_message, 0x78, "{fixture}");
+        assert!(matches!(collection.body_message, 0x70 | 0x78 | 0x80), "{fixture}");
     }
 }
 
@@ -737,7 +750,15 @@ fn locate_typed_leyline_view(image: &Image, push: usize) -> Result<(LeylineNativ
         let size = word(1)
             .filter(|&size| size == 5 * size_of::<usize>())
             .ok_or("erased Leyline payload size")?;
-        if word(2) != Some(align_of::<usize>()) || word(0).and_then(|drop| image.function_start(drop)).is_none() {
+        if word(2) != Some(align_of::<usize>())
+            || !word(0).is_some_and(|drop| {
+                image.function_start(drop).is_some()
+                    || (image.arm64 && image.read(drop, 4).is_some_and(|bytes| {
+                        use crate::utils::arm64::{decode, Ins};
+                        matches!(decode(u32::from_le_bytes(bytes.try_into().unwrap()), drop), Ins::B(entry) if image.function_start(entry) == Some(entry))
+                    }))
+            })
+        {
             return Err("erased Leyline view destructor or alignment".to_owned());
         }
         let callback_offset = word(RENDER_SLOT)

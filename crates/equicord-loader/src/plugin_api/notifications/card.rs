@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -10,8 +11,9 @@ use serde_json::json;
 use crate::api::settings_model;
 use crate::components::gpui::{self, Div, Gpui};
 use crate::components::plugin_modal::parse_color;
-use crate::utils::arm64::{self, Ins};
+use crate::utils::flow::{self, Holder, Value};
 use crate::utils::image::{Image, Survivors};
+use crate::utils::ops::Op;
 
 pub const CLICK_EVENT: &str = "equicord:notification-click";
 pub const CLOSE_EVENT: &str = "equicord:notification-close";
@@ -19,6 +21,8 @@ pub const CLOSE_EVENT: &str = "equicord:notification-close";
 const WAITING: usize = 64;
 const TICK: Duration = Duration::from_millis(50);
 const DEFAULT_TIMEOUT: u64 = 5000;
+// The title bar row ends where the caption buttons start.
+pub const CAPTIONS: f32 = if cfg!(windows) { 117.0 } else { 0.0 };
 const WIDTH: f32 = 380.0;
 
 // An animated image keeps its view redrawing while Phoenix is idle.
@@ -108,8 +112,16 @@ pub fn focused() -> bool {
 }
 
 #[cfg(not(windows))]
+static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
+
+#[cfg(not(windows))]
+pub fn note_focus(focused: bool) {
+    WINDOW_FOCUSED.store(focused, Ordering::Relaxed);
+}
+
+#[cfg(not(windows))]
 pub fn focused() -> bool {
-    true
+    WINDOW_FOCUSED.load(Ordering::Relaxed)
 }
 
 fn timeout() -> Duration {
@@ -186,7 +198,7 @@ fn close(id: u64) -> Option<Card> {
     Some(card)
 }
 
-fn redraw() {
+pub fn redraw() {
     if REDRAW_QUEUED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -346,21 +358,30 @@ pub fn locate_viewport(image: &Image) -> Result<usize, String> {
         .ok_or("window overlays have no bounds")?;
     let bytes = image.read(start, end - start).ok_or("window overlays are not mapped")?;
     let loads: Vec<(usize, usize)> = if image.arm64 {
-        bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter_map(|&word| match arm64::decode(u32::from_le_bytes(word), 0) {
-                Ins::Load {
-                    rn,
+        let mut loads = Vec::new();
+        flow::walk::<()>(image, start, end, |ins, state| {
+            if let Op::Load {
+                dst,
+                pair,
+                mem,
+                size: 4,
+            } = ins.op
+                && dst.0 >= 32
+                && let Value::Loaded {
+                    from: Holder::Argument(1),
                     offset,
-                    size: 4,
-                    simd: true,
                     ..
-                } => Some((rn.into(), offset as usize)),
-                _ => None,
-            })
-            .collect()
+                } = state.load(mem, 0, 4)
+                && offset > 0x1000
+            {
+                loads.push((1, offset as usize));
+                if pair.is_some() {
+                    loads.push((1, offset as usize + 4));
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        loads
     } else {
         Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
             .into_iter()
@@ -385,17 +406,23 @@ pub fn install(image: &Image) -> String {
     }
 }
 
-fn window_height() -> Option<f32> {
+pub fn window_size() -> Option<[f32; 2]> {
     let window = Gpui::main_window() as *const u8;
     let at = VIEWPORT.load(Ordering::Relaxed);
     if window.is_null() || at == 0 {
         return None;
     }
     // SAFETY: the main window is live on this thread and holds its viewport size at the located offset.
-    let height = unsafe { window.add(at + 4).cast::<f32>().read_unaligned() };
-    (100.0..100_000.0)
-        .contains(&height)
-        .then_some(height / crate::components::gpui::zoom())
+    let size = unsafe { window.add(at).cast::<[f32; 2]>().read_unaligned() };
+    size.iter()
+        .all(|along| (100.0..100_000.0).contains(along))
+        .then(|| size.map(|along| along / crate::components::gpui::zoom()))
+}
+
+pub(crate) fn animation_tick(g: &Gpui, id: u64) -> Div {
+    static ANIMATE: std::sync::Once = std::sync::Once::new();
+    ANIMATE.call_once(|| crate::components::artwork::add("equicord/notification/frames.gif", FRAMES));
+    g.animated_cover_image("equicord/notification/frames.gif", 1.0, 0.0, id)
 }
 
 fn frame(g: &Gpui, card: &Card, elapsed: Duration) -> Div {
@@ -446,9 +473,7 @@ fn frame(g: &Gpui, card: &Card, elapsed: Duration) -> Div {
         body = g.child(body, bar);
     }
     let body = g.attach_left_click_ids(body, [card.id, 0], on_click);
-    static ANIMATE: std::sync::Once = std::sync::Once::new();
-    ANIMATE.call_once(|| crate::components::artwork::add("equicord/notification/frames.gif", FRAMES));
-    let frames = g.animated_cover_image("equicord/notification/frames.gif", 1.0, 0.0, card.id);
+    let frames = animation_tick(g, card.id);
 
     let frame = g.style(g.stack(0.0), |style| {
         style.px::<1>(style.layout.size, WIDTH);
@@ -483,6 +508,7 @@ pub fn overlay() -> Vec<[u64; 4]> {
         settings_model::value("notifications.position").is_none_or(|position| position.as_str() != Some("top-right"));
     let queued = if bottom { Corner::BottomRight } else { Corner::TopRight };
     let mut columns = Vec::new();
+    columns.extend(crate::plugin_api::notices::banner::overlay());
     for corner in [
         Corner::TopLeft,
         Corner::TopRight,
@@ -506,16 +532,14 @@ pub fn overlay() -> Vec<[u64; 4]> {
         if top {
             frames.reverse();
         }
-        let height = window_height().filter(|_| !top);
-        // The title bar row ends where the caption buttons start.
-        let captions = if cfg!(windows) { 117.0 } else { 0.0 };
+        let height = window_size().filter(|_| !top).map(|[_, height]| height);
         let column = g.style(g.stack(12.0), |style| {
             style.put(style.layout.position, 1u8);
             style.px::<1>(style.layout.inset, 0.0);
             if matches!(corner, Corner::TopLeft | Corner::BottomLeft) {
                 style.px::<1>(style.layout.inset + 24, 0.0);
             } else {
-                style.px::<1>(style.layout.inset + 8, -captions);
+                style.px::<1>(style.layout.inset + 8, -CAPTIONS);
             }
             style.px::<1>(style.layout.size, WIDTH + 32.0);
             style.px::<4>(style.layout.padding, 16.0);

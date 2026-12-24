@@ -1,7 +1,20 @@
 declare namespace Equicord {
+    interface OverlayItem {
+        x: number;
+        y: number;
+        size: number;
+        opacity?: number;
+        color?: string;
+        text?: string;
+        round?: boolean;
+        sprite?: { url: string; columns: number; rows: number; column: number; row: number };
+    }
+
     type ChannelAck = {
         channel_id: string;
         message_id: string;
+        /** Null outside a server. */
+        guild_id: string | null;
     };
 
     type FrecencySettings = {
@@ -140,6 +153,7 @@ declare namespace Equicord {
     }
 
     type UiNode =
+        | { type: "profile_collection"; label: string; action: string; count: number; previews: { src?: string; userId?: string; text?: string; background?: string; icon?: string; }[]; }
         | (UiBoxStyle & { type: "stack"; gap?: number; align?: "start" | "center" | "end" | "stretch"; justify?: "start" | "between" | "center" | "end"; children: UiNode[]; })
         | (UiBoxStyle & { type: "row"; gap?: number; wrap?: boolean; align?: "start" | "center" | "end" | "stretch"; justify?: "start" | "between" | "around" | "center" | "end"; children: UiNode[]; })
         | { type: "scroll"; id?: string; gap?: number; height?: number; maxHeight?: number; width?: number; flexGrow?: number; padding?: number; paddingX?: number; paddingY?: number; children: UiNode[]; }
@@ -153,13 +167,14 @@ declare namespace Equicord {
         | { type: "text"; text: string; size?: number; weight?: number; color?: "text" | "muted" | "danger" | "positive" | "brand" | "link" | "warn" | string; width?: number; flexGrow?: number; }
         | { type: "dot"; color?: string; size?: number; }
         | { type: "badge"; text: string; color?: string; bg?: string; }
+        | { type: "user_mention"; userId: string; name?: string; }
         | { type: "avatar"; userId?: string; name?: string; size?: number; fallbackColor?: string; }
         | { type: "perm_icon"; state: "allowed" | "denied"; }
         | { type: "info_icon"; id?: string; tooltip?: string; }
         /** `width` and `height` fit the image inside that box, `height` alone fills the width and crops. */
         | { type: "image"; src: string; size?: number; width?: number; height?: number; radius?: number; }
         /** Monospace lines on a code background. */
-        | { type: "code"; text: string; size?: number; }
+        | { type: "code"; text: string; size?: number; language?: "json"; }
         /** Text with Discord's `<t:seconds:style>` timestamp tags shown as the client shows them. */
         | { type: "markdown"; text: string; size?: number; weight?: number; color?: string; }
         | { type: "notice"; icon?: string; color?: "info" | "warn" | "danger"; text: string; }
@@ -170,8 +185,10 @@ declare namespace Equicord {
         | { type: "color"; id: string; value: string; placeholder?: string; action: string; }
         | { type: "select"; id: string; value: string; disabled?: boolean; grow?: boolean; options: readonly { label: string; value: string; }[]; action: string; }
         | { type: "switch"; id: string; label: string; description?: string; value: boolean; disabled?: boolean; action: string; }
-        | { type: "icon"; icon: string; size?: number; color?: "default" | "brand" | "danger" | "positive" | "muted" | string; active?: boolean; }
-        | { type: "button"; id: string; label: string; tooltip?: string; icon?: string; active?: boolean; color?: "default" | "brand" | "danger" | "positive" | "muted"; variant?: "primary" | "secondary" | "danger" | "danger_secondary" | "positive" | "critical-primary" | "critical-secondary"; size?: "small" | "medium"; disabled?: boolean; action: string; };
+        | { type: "icon"; icon: string; size?: number; color?: "default" | "brand" | "danger" | "positive" | "muted" | string; active?: boolean; /** Not shown in settings. */ tooltip?: string; }
+        /** Settings only. A click sends the icon path to `onAction`. */
+        | { type: "icon_grid"; icons: readonly string[]; }
+        | { type: "button"; id: string; label: string; tooltip?: string; icon?: string; image?: string; imageLight?: string; imageSize?: number; active?: boolean; color?: "default" | "brand" | "danger" | "positive" | "muted"; variant?: "primary" | "secondary" | "danger" | "danger_secondary" | "positive" | "critical-primary" | "critical-secondary"; size?: "small" | "medium"; disabled?: boolean; action: string; };
 
     interface CustomModalFooterButton {
         id?: string;
@@ -203,9 +220,23 @@ declare namespace Equicord {
         onClick?: (event: UiClickEvent) => void;
     }
 
+    interface ImageFrame {
+        width: number;
+        height: number;
+        data: Uint8Array;
+        delay: number;
+    }
+
     /** What a context menu was opened on. */
     interface ContextMenuContext {
         navId: string;
+        selectedText?: string;
+        activityId?: string;
+        applicationId?: string;
+        roleId?: string;
+        emojiId?: string;
+        stickerId?: string;
+        attachmentId?: string;
         messageId?: string;
         channelId?: string;
         guildId?: string;
@@ -214,6 +245,7 @@ declare namespace Equicord {
 
     /** A row as a patch sees it. Rows already in the menu carry `native`, they can be moved or removed but not changed. */
     interface ContextMenuRow extends ContextMenuChildItem {
+        icon?: string;
         readonly native?: number;
     }
 
@@ -302,6 +334,10 @@ declare namespace Equicord {
     interface Plugin extends Manifest {
         settings?: Settings<any>;
         /** Drawn under the description in the plugin's settings modal. */
+        settingsTab?: "startupTimings" | {
+            render(): UiNode;
+            onAction?(action: string, value?: string): void;
+        };
         settingsAboutComponent?(): UiNode | null;
         onAboutAction?(action: string, value?: string): void;
         start?(): void | Promise<void>;
@@ -326,10 +362,10 @@ declare namespace Equicord {
         /** Outbound gateway interceptors keyed by opcode name/number. Return modified data, false to drop, or void. */
         gatewaySendBefore?: Record<string, (data: any, frame: OutboundGatewayFrame) => any | false>;
         /** Runs before a message is sent. Change message.content to rewrite it, return { cancel: true } to stop it. */
-        onBeforeMessageSend?(channelId: string, message: Equicord.OutgoingMessage, options: Equicord.SendMessageOptions, props: Equicord.SendMessageProps): void | Equicord.Cancel;
+        onBeforeMessageSend?(channelId: string, message: Equicord.OutgoingMessage, options: Equicord.SendMessageOptions, props: Equicord.SendMessageProps): void | Equicord.Cancel | Promise<void | Equicord.Cancel>;
         audioProcessor?: Equicord.AudioProcessor;
         /** Runs before a message edit is saved. Change message.content to rewrite it, return { cancel: true } to stop it. */
-        onBeforeMessageEdit?(channelId: string, messageId: string, message: Equicord.EditedMessage): void | Equicord.Cancel;
+        onBeforeMessageEdit?(channelId: string, messageId: string, message: Equicord.EditedMessage): void | Equicord.Cancel | Promise<void | Equicord.Cancel>;
         /** Runs on a left click on a message row. */
         onMessageClick?(message: Record<string, any>, channel: Record<string, any>, event: Equicord.MessageClickEvent): void;
         /** Renders an accessory for each message. Return null to skip that message. */
@@ -420,6 +456,7 @@ declare namespace Equicord {
         /** Only { id } when equicord.stores does not know the channel. */
         channel: Record<string, any> & { id: string; };
         guild?: Record<string, any>;
+        readonly messageReference?: OutgoingMessage["messageReference"];
     }
 
     type CommandReturnValue = void | { content: string; };
@@ -474,28 +511,42 @@ declare namespace Equicord {
         body: any;
     }
 
-    interface OutgoingMessage {
-        content: string;
+    interface OutgoingMessage extends EditedMessage {
+        readonly tts?: boolean;
+        readonly stickerIds?: string[];
+        readonly messageReference?: { channel_id: string; message_id: string };
         nonce: string;
         /** Added to the flags Discord gets, such as 4096 for a silent message or 4 to hide embeds. */
         flags: number;
     }
 
     interface EditedMessage {
+        readonly validNonShortcutEmojis: { id: string; name: string; originalName: string; animated: boolean; guildId?: string }[];
+        readonly invalidEmojis: EditedMessage["validNonShortcutEmojis"];
         content: string;
     }
 
     interface SendMessageOptions {
+        readonly uploads: readonly { id: string | number; filename: string; uploaded_filename?: string; description?: string }[];
+        readonly command: unknown | null;
+        readonly location: string;
+        readonly stickerIds: string[];
+        readonly stickers: string[];
+        readonly messageReference?: OutgoingMessage["messageReference"];
         readonly channelId: string;
         readonly content: string;
     }
 
     interface SendMessageProps {
+        readonly uploads: SendMessageOptions["uploads"];
+        readonly hasStickers: boolean;
         readonly content: string;
         readonly channel: Record<string, any>;
     }
 
     interface MessageClickEvent {
+        readonly target: { messageId: string; channelId: string };
+        readonly defaultPrevented: boolean;
         readonly type: "click";
         readonly clientX: number;
         readonly clientY: number;
@@ -712,12 +763,13 @@ declare namespace Equicord {
     }
 
     /** A key going down or up in a focused Phoenix window. A before handler of "equicord:keydown" that returns false
-     * keeps the key from Phoenix, so a text input does not type it either. Windows only for now. */
+     * keeps the key from Phoenix, so a text input does not type it either. Windows and Linux x64 only. */
     interface KeyEvent extends Modifiers {
         /** GPUI's lowercase name: "k", "1", "f9", "escape", "enter", "space", "backspace", "up", "pageup". */
         key: string;
         /** The text the key types with the held modifiers, like "K" for shift+k. */
         keyChar: string | null;
+        textInputFocused?: boolean | null;
         /** Only on "equicord:keydown". True for an auto repeat. */
         repeat?: boolean;
     }
@@ -803,6 +855,9 @@ declare namespace Equicord {
         streamerMode?(): boolean | null;
         /** Turns streamer mode on or off the way Phoenix's settings toggle does. */
         setStreamerMode?(enabled: boolean): boolean;
+        /** Adds, replaces or with null removes your activity under `id`. It goes out with Phoenix's own activities in
+         * every presence update. */
+        setLocalActivity?(id: string, activity: Record<string, any> | null): boolean;
         /** Rounds relative times like "3 days ago" down instead of to the nearest unit. */
         setRelativeTimeFloor?(enabled: boolean): boolean;
         /** Your own self mute and self deafen settings, null before Phoenix has a voice client. `equicord.gateway.on`
@@ -920,6 +975,8 @@ declare namespace Equicord {
         /** ISO date. */
         obtainedAt?: string;
         rarity?: 1 | 2 | 3 | 5;
+        style?: "round";
+        contextMenu?: "copy";
         onClick?(event: BadgeMouseEvent, props: ProfileBadge & BadgeUserArgs): void;
         onContextMenu?(event: BadgeMouseEvent, props: ProfileBadge & BadgeUserArgs): void;
         shouldShow?(args: BadgeUserArgs): boolean;
@@ -1017,9 +1074,10 @@ declare namespace Equicord {
         /** Context-menu danger styling shorthand (equivalent to color: "danger"). */
         danger?: boolean;
         /** headerBar: the title bar ("headerbar", the default) or the channel toolbar ("channeltoolbar"). */
-        location?: "headerbar" | "channeltoolbar";
+        location?: "headerbar" | "channeltoolbar" | "roles";
         /** chatBox: only the main chat ("main"), or the main chat and the thread sidebar ("any"). Every composer when unset. */
         chat?: "main" | "any";
+        chatBarButtonWrapper?: { open: boolean; priority?: number; hideWhenDisabled?: boolean; };
         /** userArea: colors the icon like a muted button (redGlow) or in Discord's warning orange (orangeGlow). */
         redGlow?: boolean;
         orangeGlow?: boolean;
@@ -1095,7 +1153,8 @@ declare namespace Equicord {
         readonly channel?: Readonly<Record<string, any>>;
     }
 
-    type MessageAccessoryFactory = (props: MessageAccessoryProps) => UiNode | readonly UiNode[] | string | number | boolean | null | undefined;
+    type MessageAccessoryResult = UiNode | readonly UiNode[] | string | number | boolean | null | undefined;
+    type MessageAccessoryFactory = (props: MessageAccessoryProps, show: (node: MessageAccessoryResult) => void) => MessageAccessoryResult | Promise<MessageAccessoryResult>;
 
     interface MessageAccessoryRegistry extends UiSlotRegistry {
         addMessageAccessory(id: string, render: MessageAccessoryFactory, position?: number, onAction?: UiSlotMeta["onAction"]): void;
@@ -1116,6 +1175,8 @@ declare namespace Equicord {
     interface MessageDecorationRegistry extends UiSlotRegistry {
         addMessageDecoration(id: string, render: MessageDecorationFactory): void;
         removeMessageDecoration(id: string): boolean;
+        /** Asks again for the messages of a user, or for all of them, when what a decoration reads has changed. */
+        refresh(userId?: string): void;
     }
 
     interface MessagePopoverButtonItem {
@@ -1228,6 +1289,9 @@ declare const equicord: {
         readonly CUSTOM: "custom";
         readonly COMPONENT: "component";
     };
+    openSettingsTab(): boolean;
+    refreshSettingsTab(): void;
+    iconNames(): string[];
     definePlugin(plugin: Equicord.Plugin): void;
     definePluginSettings<const D extends Equicord.Options>(def: D, checks?: Equicord.SettingsChecks<D>): Equicord.Settings<D>;
     /** Equicord's @api/Settings: every setting, like Settings.plugins.NoTrack.enabled. */
@@ -1236,6 +1300,7 @@ declare const equicord: {
     readonly PlainSettings: any;
     readonly SettingsStore: Equicord.SettingsStore;
     migratePluginSettings(name: string, ...oldNames: string[]): void;
+    migrateSettingFromStorage(key: string, storageKey: string, accepts: (value: unknown) => boolean): void;
     migratePluginSetting(pluginName: string, newSetting: string, oldSetting: string): void;
     migratePluginToSettings(deleteOldSettings: boolean, newName: string, oldName: string, ...settingNames: string[]): void;
     migrateSettingToPlugin(newName: string, oldName: string, settingName: string): void;
@@ -1368,6 +1433,7 @@ declare const equicord: {
                 label: string;
                 subtext?: string;
                 icon?: string;
+                color?: "danger" | `#${string}`;
                 danger?: boolean;
                 disabled?: boolean;
                 checked?: boolean;
@@ -1418,6 +1484,10 @@ declare const equicord: {
         /** @deprecated Use chatBox. */
         readonly chatButtons: Equicord.UiSlotRegistry;
         readonly userArea: Equicord.UiSlotRegistry;
+        readonly overlay: {
+            viewport(): { width: number; height: number; x: number; y: number } | null;
+            draw(items: Equicord.OverlayItem[]): boolean;
+        };
         readonly headerBar: Equicord.HeaderBarRegistry;
         readonly memberList: Equicord.UiSlotRegistry;
         readonly serverList: Equicord.UiSlotRegistry;
@@ -1579,7 +1649,9 @@ declare const equicord: {
         /** Queues an outgoing Discord Gateway frame `{"op": op, "d": d}` to send on the live session. */
         send(op: number, d?: any): void;
         /** Feeds an event to Phoenix as if the gateway sent it: MESSAGE_CREATE, MESSAGE_UPDATE, MESSAGE_DELETE,
-         * MESSAGE_DELETE_BULK, MESSAGE_REACTION_ADD, MESSAGE_REACTION_REMOVE, TYPING_START or PRESENCE_UPDATE. */
+         * MESSAGE_DELETE_BULK, MESSAGE_REACTION_ADD, MESSAGE_REACTION_REMOVE, TYPING_START, PRESENCE_UPDATE,
+         * CHANNEL_UPDATE or THREAD_UPDATE. A channel or thread update replaces what Phoenix has, so pass the whole
+         * payload the gateway sent, not only the changed fields. */
         dispatch(event: string, data: Record<string, any>): void;
     };
     /** Rejects when the status is not 2xx. The error has the response fields on it. */
@@ -1593,9 +1665,7 @@ declare const equicord: {
         onBeforeRequest(handler: (request: Equicord.OutgoingRestRequest) => void | Equicord.Cancel): () => void;
     };
     readonly native: Equicord.Natives;
-    /** The chat input's text by channel. Off on arm64. */
     readonly composer: {
-        /** "" when that channel's chat input was not drawn since Phoenix started. */
         getDraft(channelId: string): string;
         /** Drafts that are not empty, timestamp in ms of the last change. */
         getDrafts(): { channelId: string; draft: string; timestamp: number }[];
@@ -1612,11 +1682,11 @@ declare const equicord: {
                 message: Equicord.OutgoingMessage,
                 options: Equicord.SendMessageOptions,
                 props: Equicord.SendMessageProps,
-            ) => void | Equicord.Cancel,
+            ) => void | Equicord.Cancel | Promise<void | Equicord.Cancel>,
         ): () => void;
         /** Runs before a message edit is saved. Keep it fast, the edit waits at most 100 ms. Returns a function that removes it. */
         onBeforeEdit(
-            handler: (channelId: string, messageId: string, message: Equicord.EditedMessage) => void | Equicord.Cancel,
+            handler: (channelId: string, messageId: string, message: Equicord.EditedMessage) => void | Equicord.Cancel | Promise<void | Equicord.Cancel>,
         ): () => void;
         /** Runs on a left click on a message row. Returns a function that removes it. */
         onClick(
@@ -1631,6 +1701,28 @@ declare const equicord: {
     /** Users Phoenix has cached, and the signed in user. Undefined for anyone else. */
     readonly users: {
         get(id: string): Equicord.User | undefined;
+    };
+    readonly images: {
+        decode(bytes: Uint8Array): Promise<Equicord.ImageFrame[]>;
+        text(width: number, text: string, options?: {
+            font?: "sans-serif" | "serif" | "monospace";
+            size?: number;
+            padding?: number;
+            color?: number;
+            background?: number;
+        }): Promise<Equicord.ImageFrame>;
+        canvas(width: number, height: number, layers?: {
+            image: Equicord.ImageFrame;
+            x: number;
+            y: number;
+            width: number;
+            height: number;
+            rotate?: 0 | 90 | 180 | 270;
+            flipX?: boolean;
+            flipY?: boolean;
+        }[]): Promise<Equicord.ImageFrame>;
+        encodePng(image: Equicord.ImageFrame): Promise<Uint8Array>;
+        encodeGif(frames: Equicord.ImageFrame[]): Promise<Uint8Array>;
     };
     /** Native OS JSON file picker/saver dialogs. */
     readonly files: {
@@ -1664,6 +1756,10 @@ declare const equicord: {
         addAudioProcessor(key: string, processor: Equicord.AudioProcessor): void;
         removeAudioProcessor(key: string): void;
         defaultAudioNames(): string[];
+        /** Discord's sound pack ids, "classic" first. */
+        soundpacks(): string[];
+        /** The sounds a pack replaces, by name, such as { message1: "bit_message1" } for "retro". */
+        getSoundpackMap(pack: string): Record<string, string>;
         readonly audioProcessorFunctions: Record<string, Equicord.AudioProcessor>;
     };
     /** Strict localhost-only UDP & RFC 6455 WebSocket client for desktop companion apps (XSOverlay, Orbolay, Tidal). */

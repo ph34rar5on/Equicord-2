@@ -1,4 +1,5 @@
 import { refreshMemberListDecorators } from "@api/MemberListDecorators";
+import { refreshMessageDecorations } from "@api/MessageDecorations";
 import { definePluginSettings } from "@api/Settings";
 import { PresenceStore, UserStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
@@ -31,11 +32,13 @@ const PLATFORM_LABELS: Record<string, string> = {
 };
 
 const PLATFORM_ICONS: Record<string, string> = {
-    desktop: "icons/Laptop.svg",
-    web: "icons/GlobeEarth.svg",
-    mobile: "icons/MobilePhone.svg",
-    embedded: "icons/GameController.svg",
-    vr: "icons/VrHeadset.svg",
+    desktop: "equicord/platform/desktop.svg",
+    web: "equicord/platform/web.svg",
+    mobile: "equicord/platform/mobile.svg",
+    embedded: "equicord/user-area/game-controller.svg",
+    vr: "equicord/platform/vr.svg",
+    suncord: "equicord/platform/suncord.svg",
+    vencord: "equicord/platform/vencord.svg",
 };
 
 const STATUS_PRIORITY: Record<string, number> = {
@@ -59,12 +62,22 @@ function statusColor(status: string | undefined): string {
     }
 }
 
-function platformIndicator(user: any, size: number): Equicord.UiNode | null {
+function platformIcon(platform: string, small: boolean) {
+    const { ConsoleIcon } = settings.store;
+    const name = platform === "embedded" && ConsoleIcon !== "equicord" ? ConsoleIcon : platform;
+    const size = name === "mobile" ? 17 : name === "suncord" ? 24 : 20;
+    return {
+        icon: PLATFORM_ICONS[name] ?? PLATFORM_ICONS.desktop,
+        tooltip: PLATFORM_LABELS[platform] ?? platform.charAt(0).toUpperCase() + platform.slice(1),
+        size: size - (small ? 3 : 0),
+    };
+}
+
+function platformIndicator(user: any, small: boolean): Equicord.UiNode | null {
     if (!user?.id || (user.bot && !settings.store.showBots)) return null;
     const children: Equicord.UiNode[] = Object.entries(getClientStatus(String(user.id)) ?? {}).map(([platform, status]) => ({
         type: "icon",
-        icon: PLATFORM_ICONS[platform] ?? PLATFORM_ICONS.desktop,
-        size,
+        ...platformIcon(platform, small),
         color: statusColor(status),
     }));
     return children.length ? { type: "row", gap: 2, align: "center", children } : null;
@@ -86,6 +99,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Show indicators inside messages",
         default: true,
+        onChange: () => refreshMessageDecorations(),
     },
     colorMobileIndicator: {
         type: OptionType.BOOLEAN,
@@ -98,7 +112,10 @@ const settings = definePluginSettings({
         description: "Whether to show platform indicators on bots",
         default: false,
         restartNeeded: false,
-        onChange: () => refreshMemberListDecorators(),
+        onChange: () => {
+            refreshMemberListDecorators();
+            refreshMessageDecorations();
+        },
     },
     ConsoleIcon: {
         type: OptionType.SELECT,
@@ -189,21 +206,19 @@ definePlugin({
     renderMemberListDecorator({ user }) {
         if (!settings.store.list || !user || (user.bot && !settings.store.showBots)) return null;
         return Object.entries(getClientStatus(user.id) ?? {}).map(([platform, status]) => ({
-            icon: PLATFORM_ICONS[platform] ?? PLATFORM_ICONS.desktop,
-            tooltip: PLATFORM_LABELS[platform] ?? platform.charAt(0).toUpperCase() + platform.slice(1),
+            ...platformIcon(platform, true),
             color: statusColor(status),
-            size: 14,
         }));
     },
 
     renderNicknameIcon({ userId }) {
         if (!settings.store.profiles) return null;
-        return platformIndicator(UserStore.getUser(userId), 17);
+        return platformIndicator(UserStore.getUser(userId), true);
     },
 
     renderMessageDecoration({ message }) {
         if (!settings.store.messages) return null;
-        return platformIndicator(message.author, 20);
+        return platformIndicator(message.author, false);
     },
 
     gateway: {
@@ -227,6 +242,7 @@ definePlugin({
                     for (const p of g.presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
                 }
             }
+            refreshMessageDecorations();
         },
         READY_SUPPLEMENTAL(data: {
             merged_presences?: { friends?: any[]; guilds?: any[][] };
@@ -239,22 +255,36 @@ definePlugin({
                     for (const p of g.presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
                 }
             }
+            refreshMessageDecorations();
         },
         GUILD_CREATE(g: { presences?: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }[] }) {
             if (!Array.isArray(g?.presences)) return;
             for (const p of g.presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
+            refreshMessageDecorations();
+        },
+        GUILD_MEMBER_LIST_UPDATE(data: { ops?: { item?: any; items?: any[] }[] }) {
+            for (const op of data?.ops ?? []) {
+                for (const item of op.items ?? [op.item]) {
+                    recordClientStatus(item?.member?.user?.id, item?.member?.presence?.client_status);
+                }
+            }
+            refreshMessageDecorations();
         },
         PRESENCE_UPDATE(p: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }) {
             const uid = p?.user?.id ?? p?.user_id;
             recordClientStatus(uid, p?.client_status);
-            if (typeof uid === "string") refreshMemberListDecorators(uid);
+            if (typeof uid !== "string") return;
+            refreshMemberListDecorators(uid);
+            refreshMessageDecorations(uid);
         },
         PRESENCES_REPLACE(presences: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }[]) {
             if (!Array.isArray(presences)) return;
             for (const p of presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
+            refreshMessageDecorations();
         },
         SESSIONS_REPLACE(sessions: unknown[]) {
             recordOwnSessions(sessions);
+            refreshMessageDecorations();
         },
     },
 });

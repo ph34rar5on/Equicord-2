@@ -11,7 +11,7 @@ use crate::utils::arm64::{self, Ins};
 use crate::utils::flow::{self, Returns, State, Value};
 use crate::utils::hook::Hook;
 use crate::utils::image::{Image, Slots};
-use crate::utils::ops::{self, Insn, Mem, Op, Operand, Reg, Target};
+use crate::utils::ops::{self, Flags, Insn, Mem, Op, Operand, Reg, Target};
 
 static NO_MOSAIC_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static NO_MOSAIC_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -71,21 +71,20 @@ pub fn locate_no_mosaic(image: &Image) -> Result<NoMosaicTargets, String> {
             return false;
         };
         if image.arm64 {
-            let words: Vec<Ins> = (start..end)
+            let row_height = u64::from(173.0f32.to_bits());
+            return (start..end)
                 .step_by(4)
                 .filter_map(|pc| Some(arm64::decode(read_u32(image, pc)?, pc)))
-                .collect();
-            return words.windows(10).any(|w| {
-                matches!(
-                    w[0],
-                    Ins::Add {
-                        rd: 31,
-                        imm: -4,
-                        flags: true,
-                        ..
+                .any(|ins| matches!(ins, Ins::Mov { imm, .. } if imm == row_height))
+                && flow::walk(image, start, end, |insn, state| match insn.flags {
+                    Flags::Compared(compared)
+                        if state.operand(compared.lhs) == Value::Argument(1) && compared.rhs == Operand::Imm(4) =>
+                    {
+                        ControlFlow::Break(())
                     }
-                ) && w[1..].iter().any(|ins| matches!(ins, Ins::Br(_)))
-            });
+                    _ => ControlFlow::Continue(()),
+                })
+                .is_some();
         }
         let body = x86_code(image, start, end);
         body.windows(8).any(|w| {
@@ -150,9 +149,9 @@ pub fn locate_no_mosaic(image: &Image) -> Result<NoMosaicTargets, String> {
             _ => None,
         };
         if let Some(target) = target
-            && let Value::Constant(_) = state.argument(1)
+            && let (first, Value::Constant(second)) = (state.argument(0), state.argument(1))
         {
-            if state.argument(0) == Value::Constant(ALIGN as u64) {
+            if matches!(first, Value::Constant(size) if size > ALIGN as u64) && second == ALIGN as u64 {
                 calls.push((HostCall::Alloc, target));
             } else if state.argument(2) == Value::Constant(ALIGN as u64) {
                 calls.push((HostCall::Dealloc, target));
@@ -210,13 +209,13 @@ fn single_rows(
         return false;
     }
 
-    // SAFETY: both were read from layout_mosaic's own calls to Phoenix's allocator, (align, size) and (ptr, size, align).
+    // SAFETY: both were read from layout_mosaic's own calls to Phoenix's allocator, (size, align) and (ptr, size, align).
     let host_alloc: extern "C-unwind" fn(usize, usize) -> *mut u8 = unsafe { std::mem::transmute(alloc_addr) };
     // SAFETY: as above.
     let host_dealloc: extern "C-unwind" fn(*mut u8, usize, usize) = unsafe { std::mem::transmute(dealloc_addr) };
     let row_size = core::mem::size_of::<MosaicRow>();
     let out_bytes = len * row_size;
-    let out_ptr = host_alloc(ALIGN, out_bytes) as *mut MosaicRow;
+    let out_ptr = host_alloc(out_bytes, ALIGN) as *mut MosaicRow;
     if out_ptr.is_null() {
         return false;
     }
@@ -276,19 +275,22 @@ fn single_rows(
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_no_mosaic_entry",
+    ".globl {eq_no_mosaic_entry}",
     ".p2align 2",
-    "_eq_no_mosaic_entry:",
+    "{eq_no_mosaic_entry}:",
     "    mov x2, x8",
-    "    b _eq_no_mosaic_detour",
-    ".globl _eq_call_no_mosaic_tramp",
+    "    b {eq_no_mosaic_detour}",
+    ".globl {eq_call_no_mosaic_tramp}",
     ".p2align 2",
-    "_eq_call_no_mosaic_tramp:",
+    "{eq_call_no_mosaic_tramp}:",
     "    mov x16, x0",
     "    mov x8, x1",
     "    mov x0, x2",
     "    mov x1, x3",
     "    br x16",
+    eq_no_mosaic_entry = sym eq_no_mosaic_entry,
+    eq_no_mosaic_detour = sym eq_no_mosaic_detour,
+    eq_call_no_mosaic_tramp = sym eq_call_no_mosaic_tramp,
 );
 
 #[cfg(target_arch = "aarch64")]

@@ -35,7 +35,7 @@ pub(crate) mod locate;
 #[cfg(target_os = "macos")]
 pub mod macos_appkit;
 pub mod message_alerts;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub mod messages;
 pub mod mic_loopback_tester;
 pub mod middle_click_tweaks;
@@ -47,7 +47,6 @@ pub mod no_rpc;
 pub mod no_typing_animation;
 pub mod open_channel;
 pub mod plain_folder_icon;
-pub mod push_access;
 pub mod relaunch;
 pub mod repatch;
 pub mod streaming_codec_disabler;

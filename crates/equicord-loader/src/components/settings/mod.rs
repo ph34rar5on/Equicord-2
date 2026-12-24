@@ -66,6 +66,10 @@ fn section_index(location: &str, native_ids: &[String]) -> usize {
 }
 
 fn write_section_table(table: &SectionTable, location: &str) {
+    let mask = ACTIVE_TABS.load(Ordering::Relaxed);
+    let mut entry = table.eq_entry;
+    entry[6] = PAGE_IDS[mask].as_ptr() as usize;
+    entry[7] = CORE_PAGES + mask.count_ones() as usize;
     let count = table.native_bytes.len() / table.entry;
     let index = section_index(location, &table.native_ids).min(count);
     let prefix = index * table.entry;
@@ -78,7 +82,7 @@ fn write_section_table(table: &SectionTable, location: &str) {
             std::ptr::copy_nonoverlapping(table.native_bytes.as_ptr(), dst, prefix);
         }
         std::ptr::copy_nonoverlapping(
-            table.eq_entry.as_ptr().cast::<u8>(),
+            entry.as_ptr().cast::<u8>(),
             dst.add(prefix),
             table.entry.min(size_of_val(&table.eq_entry)),
         );
@@ -130,7 +134,7 @@ pub fn apply_section_location() {
 const EQ_ID: &str = "DESKTOP_EQUICORD_SECTION";
 const EQ_NAME: &str = "Equicord Settings";
 const FIRST_PAGE: u8 = 31;
-const PAGE_LABELS: [(&str, &str, &str); 8] = [
+const PAGE_LABELS: [(&str, &str, &str); 10] = [
     ("Equicord", "DESKTOP_EQUICORD", "icons/Settings.svg"),
     ("Plugins", "DESKTOP_EQUICORD_PLUGINS", "icons/PuzzlePiece.svg"),
     ("Themes", "DESKTOP_EQUICORD_THEMES", "icons/PaintPalette.svg"),
@@ -143,18 +147,75 @@ const PAGE_LABELS: [(&str, &str, &str); 8] = [
         "icons/Refresh.svg",
     ),
     ("Startup Timings", "DESKTOP_EQUICORD_STARTUP_TIMINGS", "icons/Clock.svg"),
+    (
+        "Icon Finder",
+        "DESKTOP_EQUICORD_ICON_VIEWER",
+        "icons/MagnifyingGlass.svg",
+    ),
+    (
+        "Theme Library",
+        "DESKTOP_EQUICORD_THEME_LIBRARY",
+        "icons/PaintPalette.svg",
+    ),
 ];
 const END_PAGE: u8 = FIRST_PAGE + PAGE_LABELS.len() as u8;
 
-static EQ_SECTION_PAGEIDS: [u8; PAGE_LABELS.len()] = {
-    let mut ids = [0; PAGE_LABELS.len()];
-    let mut i = 0;
-    while i < ids.len() {
-        ids[i] = FIRST_PAGE + i as u8;
-        i += 1;
+const TAB_OWNERS: [&str; 3] = ["StartupTimings", "IconViewer", "ThemeLibrary"];
+const CORE_PAGES: usize = PAGE_LABELS.len() - TAB_OWNERS.len();
+static ACTIVE_TABS: AtomicUsize = AtomicUsize::new(0);
+static PAGE_IDS: [[u8; PAGE_LABELS.len()]; 1 << TAB_OWNERS.len()] = {
+    let mut lists = [[0; PAGE_LABELS.len()]; 1 << TAB_OWNERS.len()];
+    let mut mask = 0;
+    while mask < lists.len() {
+        let mut index = 0;
+        let mut count = 0;
+        while index < PAGE_LABELS.len() {
+            if index < CORE_PAGES || mask & (1 << (index - CORE_PAGES)) != 0 {
+                lists[mask][count] = FIRST_PAGE + index as u8;
+                count += 1;
+            }
+            index += 1;
+        }
+        mask += 1;
     }
-    ids
+    lists
 };
+
+pub(crate) fn set_tab(owner: &str, enabled: bool) {
+    let Some(index) = TAB_OWNERS.iter().position(|&name| name == owner) else {
+        return;
+    };
+    let bit = 1 << index;
+    let old = if enabled {
+        ACTIVE_TABS.fetch_or(bit, Ordering::Relaxed)
+    } else {
+        ACTIVE_TABS.fetch_and(!bit, Ordering::Relaxed)
+    };
+    if (old & bit != 0) != enabled {
+        apply_section_location();
+    }
+}
+
+pub(crate) fn tab_title(owner: &str) -> Option<&'static str> {
+    let index = TAB_OWNERS.iter().position(|&name| name == owner)?;
+    (ACTIVE_TABS.load(Ordering::Relaxed) & (1 << index) != 0).then_some(PAGE_LABELS[CORE_PAGES + index].0)
+}
+
+pub(crate) fn render_tab(g: &gpui::Gpui, title: &str, scroll: Option<(f32, f32)>) -> gpui::Div {
+    let Some(owner) = TAB_OWNERS.into_iter().find(|name| tab_title(name) == Some(title)) else {
+        return g.div();
+    };
+    if let Err(message) = gpui::readiness() {
+        return g.text_block(gpui::SharedString::new(owner), gpui::SharedString::new(message));
+    }
+    if owner == "StartupTimings" {
+        return tabs::startup_timings::render(g);
+    }
+    let Some(tree) = crate::bridge::render_ui(owner, "$tab") else {
+        return g.div();
+    };
+    tabs::plugins::render_ui_node(g, owner, "$tab", &tree, 0, scroll)
+}
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C-unwind" {
@@ -165,6 +226,7 @@ unsafe extern "C-unwind" {
 #[cfg(target_arch = "aarch64")]
 unsafe extern "C-unwind" {
     fn eq_section_detour(view: *mut u8, a: usize, b: usize, c: usize, d: usize) -> usize;
+    fn eq_section_captured_detour(id: usize, captures: *const usize) -> usize;
 }
 
 // Section render takes stack arguments, so the native path must be a tail jump.
@@ -213,18 +275,27 @@ section_detour!(
 
 #[cfg(target_arch = "aarch64")]
 global_asm!(
-    ".globl _eq_section_detour",
+    ".globl {eq_section_detour}",
     ".p2align 2",
-    "_eq_section_detour:",
-    "    adrp x9, {page_at}@PAGE",
-    "    ldr x9, [x9, {page_at}@PAGEOFF]",
+    "{eq_section_detour}:",
+    crate::utils::arm64::page_access!("adrp x9, ", "ldr x9, [x9, ", "{page_at}", "]"),
     "    ldrb w10, [x0, x9]",
     "    sub w10, w10, #{first}",
     "    cmp w10, #{count}",
     "    b.lo 2f",
-    "    adrp x16, {tramp}@PAGE",
-    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    "3:",
+    crate::utils::arm64::load_trampoline!("{tramp}"),
     "    br x16",
+    ".globl {eq_section_captured_detour}",
+    "{eq_section_captured_detour}:",
+    crate::utils::arm64::page_access!("adrp x9, ", "ldr x9, [x9, ", "{page_at}", "]"),
+    "    ldr x11, [x1]",
+    "    ldrb w10, [x11, x9]",
+    "    sub w10, w10, #{first}",
+    "    cmp w10, #{count}",
+    "    b.hs 3b",
+    "    mov x0, x11",
+    "    ldp x3, x4, [x1, #24]",
     "2:",
     "    mov x5, x8",
     "    b {render}",
@@ -233,6 +304,8 @@ global_asm!(
     render = sym eq_section_render,
     first = const FIRST_PAGE,
     count = const PAGE_LABELS.len(),
+    eq_section_detour = sym eq_section_detour,
+    eq_section_captured_detour = sym eq_section_captured_detour,
 );
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -256,11 +329,13 @@ extern "C" fn eq_label_detour(sret: *mut u8, page: u8) -> *mut u8 {
 
 #[cfg(target_arch = "aarch64")]
 global_asm!(
-    ".globl _eq_label_entry",
+    ".globl {eq_label_entry}",
     ".p2align 2",
-    "_eq_label_entry:",
+    "{eq_label_entry}:",
     "    mov x1, x8",
-    "    b _eq_label_detour_arm64",
+    "    b {eq_label_detour_arm64}",
+    eq_label_entry = sym eq_label_entry,
+    eq_label_detour_arm64 = sym eq_label_detour_arm64,
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -420,13 +495,7 @@ fn render_section(sret: *mut u8, view: *mut u8, window: *mut core::ffi::c_void, 
                 Some(&(name, "DESKTOP_EQUICORD_BACKUP_RESTORE", _)) => {
                     render_when_ready(&g, name, tabs::backup_restore::render)
                 }
-                Some(&(name, "DESKTOP_EQUICORD_STARTUP_TIMINGS", _)) => {
-                    render_when_ready(&g, name, tabs::startup_timings::render)
-                }
-                Some(&(name, ..)) => g.text_block(
-                    gpui::SharedString::new(name),
-                    gpui::SharedString::new("Not available yet."),
-                ),
+                Some(&(name, ..)) => render_tab(&g, name, outer_scroll()),
                 _ => g.div(),
             }
         })
@@ -557,9 +626,9 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 global_asm!(
-    ".globl _eq_settings_scroll_entry",
+    ".globl {eq_settings_scroll_entry}",
     ".p2align 2",
-    "_eq_settings_scroll_entry:",
+    "{eq_settings_scroll_entry}:",
     "    stp x29, x30, [sp, #-96]!",
     "    mov x29, sp",
     "    stp x0, x1, [sp, #16]",
@@ -575,11 +644,11 @@ global_asm!(
     "    ldp x2, x3, [sp, #32]",
     "    ldp x0, x1, [sp, #16]",
     "    ldp x29, x30, [sp], #96",
-    "    adrp x16, {tramp}@PAGE",
-    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    crate::utils::arm64::load_trampoline!("{tramp}"),
     "    br x16",
     capture = sym eq_capture_settings_scroll,
     tramp = sym SETTINGS_SCROLL_TRAMP,
+    eq_settings_scroll_entry = sym eq_settings_scroll_entry,
 );
 
 /// Returns `(scroll_y, viewport_height)` from Phoenix's native outer `user-settings-content`
@@ -927,8 +996,8 @@ fn install_section(image: &Image, s: &gpui::Sidebar) -> Result<String, String> {
         EQ_NAME.as_ptr() as usize,
         EQ_NAME.len(),
         EQ_SECTION_HASH as usize,
-        EQ_SECTION_PAGEIDS.as_ptr() as usize,
-        EQ_SECTION_PAGEIDS.len(),
+        0,
+        0,
     ];
     let mut native_bytes = vec![0u8; native];
     let mut native_ids = Vec::with_capacity(native / s.entry);
@@ -1012,13 +1081,10 @@ pub fn install(image: &Image) -> Result<Installed, String> {
     if let Err(err) = gpui::prepare_modals(image, sidebar.render) {
         crate::log(&format!("settings: plugin modals unavailable: {err}"));
     }
-    #[cfg(not(target_arch = "aarch64"))]
     let (section_detour, forwarded) = match sidebar.view {
         gpui::SectionView::Argument => (eq_section_detour as *const () as usize, SECTION_ARGUMENTS),
         gpui::SectionView::Captured => (eq_section_captured_detour as *const () as usize, 3),
     };
-    #[cfg(target_arch = "aarch64")]
-    let (section_detour, forwarded) = (eq_section_detour as *const () as usize, SECTION_ARGUMENTS);
     arguments::forwards(image, sidebar.render, forwarded).map_err(|refusal| refusal.describe("section render"))?;
     PAGE_AT.store(sidebar.page_at, Ordering::Relaxed);
     LABEL_CTOR.store(sidebar.label_ctor, Ordering::Relaxed);
@@ -1117,6 +1183,13 @@ mod tests {
             }
             Pins::open(&image, "settings.scroll").address("renderer", target);
         }
+    }
+
+    #[test]
+    fn hiding_a_tab_preserves_the_other_page_ids() {
+        assert_eq!(PAGE_IDS[0], [31, 32, 33, 34, 35, 36, 37, 0, 0, 0]);
+        assert_eq!(PAGE_IDS[5], [31, 32, 33, 34, 35, 36, 37, 38, 40, 0]);
+        assert_eq!(PAGE_IDS[7], [31, 32, 33, 34, 35, 36, 37, 38, 39, 40]);
     }
 
     #[test]
@@ -1380,14 +1453,18 @@ mod tests {
     }
 
     #[test]
-    fn the_section_render_reads_the_six_arguments_its_detour_forwards() {
+    fn the_section_detour_forwards_the_renderers_arguments() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
             let sidebar = gpui::sidebar(&image, &PAGE_LABELS.map(|(_, _, icon)| icon)).unwrap();
+            let forwarded = match sidebar.view {
+                gpui::SectionView::Argument => SECTION_ARGUMENTS,
+                gpui::SectionView::Captured => 3,
+            };
             assert_eq!(
-                arguments::forwards(&image, sidebar.render, SECTION_ARGUMENTS),
+                arguments::forwards(&image, sidebar.render, forwarded),
                 Ok(()),
                 "{variable}"
             );

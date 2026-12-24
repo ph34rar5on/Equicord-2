@@ -12,18 +12,21 @@ use rquickjs::{CatchResultExt, Context, Ctx, Function, Object, Persistent, Runti
 use serde_json::{Value, json};
 
 use super::prelude_bytecode::PreludeBytecode;
-use super::{MetaEntry, Source, Task};
+use super::{MetaEntry, Source, Task, b64_decode};
 use crate::api::gateway::{self, Verdict};
-use crate::api::settings_model::{Choice, Choices, Literal, Setting};
+#[path = "plugin_settings.rs"]
+mod plugin_settings;
 use crate::api::{rest, settings_model};
 use crate::patches::declared;
 use crate::plugin_api::audio_player;
+use crate::plugin_api::images::{Job, Output};
 use crate::plugin_api::message_accessories;
 use crate::plugin_api::settings as settings_api;
 use crate::plugins::{self, Plugin};
 use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
 use crate::utils::image::Image;
 use crate::{home, log};
+use plugin_settings::{leak, settings};
 
 const PRELUDE: &str = include_str!(concat!(env!("OUT_DIR"), "/prelude.min.js"));
 static PRELUDE_HASH: LazyLock<u64> = LazyLock::new(|| fnv1a_64(FNV1A_64_OFFSET, PRELUDE.as_bytes()));
@@ -41,8 +44,19 @@ const OWN_TIME: Duration = Duration::from_millis(50);
 const MAX_EXCUSED: u32 = 10;
 const MOST_AUDIO_OPS: usize = 4096;
 
+struct MessageReply(Option<Task>);
+
+impl Drop for MessageReply {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            super::send(task);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
+    message_replies: RefCell<Option<std::sync::mpsc::Sender<MessageReply>>>,
     owner: gateway::Owner,
     deadline: Cell<Option<Instant>>,
     interrupted: Cell<bool>,
@@ -80,87 +94,6 @@ pub struct Engine {
     shared: Rc<Shared>,
     runtime: Runtime,
     prelude_bytecode: Option<PreludeBytecode>,
-}
-
-fn leak(text: &str) -> &'static str {
-    Box::leak(text.to_owned().into_boxed_str())
-}
-
-fn literal(value: &Value) -> Option<Literal> {
-    match value {
-        Value::Bool(value) => Some(Literal::Bool(*value)),
-        Value::Number(value) => value.as_f64().map(Literal::Number),
-        Value::String(value) => Some(Literal::Text(leak(value))),
-        _ => None,
-    }
-}
-
-fn settings(name: &str, defined: &Value) -> &'static [Setting] {
-    let mut out = Vec::new();
-    for def in defined.as_array().into_iter().flatten() {
-        let Some(key) = def["key"].as_str() else {
-            continue;
-        };
-        if def["component"] == true {
-            out.push(Setting {
-                key: leak(&format!("plugins.{name}.{key}")),
-                label: leak(def["label"].as_str().unwrap_or(key)),
-                description: leak(def["description"].as_str().unwrap_or("")),
-                default: Literal::Component((!def["default"].is_null()).then(|| leak(&def["default"].to_string()))),
-                choices: Choices::Free,
-                restart_needed: def["restartNeeded"] == true,
-                hidden: def["hidden"] == true,
-                requires: None,
-            });
-            continue;
-        }
-        if def["custom"] == true {
-            let default_json = def["default"].to_string();
-            out.push(Setting {
-                key: leak(&format!("plugins.{name}.{key}")),
-                label: leak(def["label"].as_str().unwrap_or(key)),
-                description: leak(def["description"].as_str().unwrap_or("")),
-                default: Literal::Custom(leak(&default_json)),
-                choices: Choices::Free,
-                restart_needed: def["restartNeeded"] == true,
-                hidden: true,
-                requires: None,
-            });
-            continue;
-        }
-        let Some(default) = literal(&def["default"]) else {
-            log(&format!("{name}: setting {} has no usable default", def["key"]));
-            continue;
-        };
-        let list: Vec<Choice> = def["choices"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|choice| {
-                Some(Choice {
-                    label: leak(choice["label"].as_str()?),
-                    value: literal(&choice["value"])?,
-                })
-            })
-            .collect();
-        let choices = match (list.is_empty(), def["marks"] == true, def["stick"] == true) {
-            (true, ..) => Choices::Free,
-            (false, true, true) => Choices::Steps(Vec::leak(list)),
-            (false, true, false) => Choices::Marks(Vec::leak(list)),
-            (false, false, _) => Choices::Options(Vec::leak(list)),
-        };
-        out.push(Setting {
-            key: leak(&format!("plugins.{name}.{key}")),
-            label: leak(def["label"].as_str().unwrap_or(key)),
-            description: leak(def["description"].as_str().unwrap_or("")),
-            default,
-            choices,
-            restart_needed: def["restartNeeded"] == true,
-            hidden: def["hidden"] == true,
-            requires: None,
-        });
-    }
-    Vec::leak(out)
 }
 
 fn fits_pending(def: &Value, value: &Value) -> bool {
@@ -267,35 +200,13 @@ fn b64_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn b64_decode(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity((s.len() / 4) * 3);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for b in s.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            _ => continue,
-        };
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    out
-}
-
 fn settle(
+    shared: &Shared,
     plugin: String,
     id: u32,
     include_bytes: bool,
 ) -> impl FnOnce(Result<rest::Response, String>) + Send + 'static {
+    let replies = shared.message_replies.borrow().clone();
     move |result| {
         let json = match result {
             Ok(mut response) => {
@@ -315,11 +226,16 @@ fn settle(
             }
             Err(error) => json!({ "error": error }),
         };
-        super::send(Task::Settled {
+        let task = Task::Settled {
             plugin,
             id,
             json: json.to_string(),
-        });
+        };
+        if let Some(replies) = replies {
+            let _ = replies.send(MessageReply(Some(task)));
+        } else {
+            super::send(task);
+        }
     }
 }
 
@@ -522,23 +438,29 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         })?,
     )?;
     let owner = name.to_owned();
+    let state = shared.clone();
     host.set(
         "request",
         Function::new(ctx.clone(), move |id: u32, json: String| {
-            rest::send(&json, settle(owner.clone(), id, false));
+            rest::send(&json, settle(&state, owner.clone(), id, false));
         })?,
     )?;
     let owner = name.to_owned();
+    let state = shared.clone();
     host.set(
         "fetch",
         Function::new(ctx.clone(), move |id: u32, json: String| {
             let request: Value = serde_json::from_str(&json).unwrap_or_default();
             if let Some(b64) = request["bodyBase64"].as_str() {
-                rest::external_raw(&request, b64_decode(b64), settle(owner.clone(), id, true));
+                rest::external_raw(&request, b64_decode(b64), settle(&state, owner.clone(), id, true));
             } else if let Some(body) = request["body"].as_str() {
-                rest::external_raw(&request, body.as_bytes().to_vec(), settle(owner.clone(), id, true));
+                rest::external_raw(
+                    &request,
+                    body.as_bytes().to_vec(),
+                    settle(&state, owner.clone(), id, true),
+                );
             } else {
-                rest::external(&request, settle(owner.clone(), id, true));
+                rest::external(&request, settle(&state, owner.clone(), id, true));
             }
         })?,
     )?;
@@ -725,6 +647,30 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             },
         )?,
     )?;
+    let owner = name.to_owned();
+    host.set(
+        "image",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, id: u32, op: String, args: rquickjs::Array<'js>, width: u32, height: u32| {
+                let (slot, job) = Job::read(&ctx, &op, args, width, height)?;
+                let plugin = owner.clone();
+                std::thread::Builder::new()
+                    .name("equicord-image".into())
+                    .spawn(move || {
+                        let result = job.run().map_err(|err| err.to_string());
+                        super::send(Task::Image {
+                            plugin,
+                            id,
+                            result,
+                            slot,
+                        });
+                    })
+                    .map_err(|err| rquickjs::Exception::throw_message(&ctx, &err.to_string()))?;
+                Ok::<_, rquickjs::Error>(())
+            },
+        )?,
+    )?;
     host.set(
         "zip",
         Function::new(
@@ -899,6 +845,53 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
             .to_string()
         })?,
     )?;
+    let owner = name.to_owned();
+    host.set(
+        "settingsTab",
+        Function::new(ctx.clone(), move |op: String| {
+            use crate::components::{gpui, settings};
+            match op.as_str() {
+                "open" => {
+                    return settings::tab_title(&owner).is_some_and(|title| {
+                        gpui::open_custom_view_modal(title, gpui::MODAL_SIZE_XL, |g, title| {
+                            const HEIGHT: f32 = 540.0;
+                            #[cfg(all(windows, target_arch = "x86_64"))]
+                            let scroll = g
+                                .tracks_scroll_offsets()
+                                .then(|| (-g.menu_scroll_offset("settings-tab"), HEIGHT));
+                            #[cfg(not(all(windows, target_arch = "x86_64")))]
+                            let scroll = None;
+                            g.scroll_box(
+                                "settings-tab",
+                                None,
+                                Some(HEIGHT),
+                                None,
+                                false,
+                                settings::render_tab(g, title, scroll),
+                            )
+                        })
+                    });
+                }
+                "refresh" => {
+                    let _ = crate::plugin_api::notifications::on_app(gpui::Gpui::notify_current_view);
+                    let _ = gpui::redraw_view();
+                }
+                _ => return false,
+            }
+            true
+        })?,
+    )?;
+    host.set(
+        "iconNames",
+        Function::new(ctx.clone(), || {
+            crate::components::gpui::ICONS
+                .get()
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>()
+        })?,
+    )?;
     host.set(
         "settingsOp",
         Function::new(ctx.clone(), |op: String, payload: String| {
@@ -998,19 +991,16 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 let Ok(patch @ Value::Object(_)) = serde_json::from_str(&patch_json) else {
                     return false;
                 };
-                if !crate::api::state::patch_message(&channel_id, &message_id, &patch) {
-                    return false;
-                }
-                if let Value::Object(mut fields) = patch
-                    && !fields.is_empty()
-                {
-                    fields.insert("id".to_owned(), Value::from(message_id));
-                    fields.insert("channel_id".to_owned(), Value::from(channel_id));
-                    super::send_after("MESSAGE_UPDATE", &Value::Object(fields).to_string());
-                }
-                true
+                super::update_message(&channel_id, &message_id, patch)
             },
         )?,
+    )?;
+    let owner = name.to_owned();
+    host.set(
+        "overlay",
+        Function::new(ctx.clone(), move |frame: String| {
+            crate::plugin_api::overlay::update(&owner, &frame)
+        })?,
     )?;
     let owner = name.to_owned();
     host.set(
@@ -1097,6 +1087,10 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 "messageDecorationResult" => json!({
                     "ok": message_accessories::accept(message_accessories::DECORATION, &owner, &payload)
                 }),
+                "refreshMessageDecorations" => {
+                    message_accessories::refresh_decorations(payload["userId"].as_str());
+                    Value::Null
+                }
                 "messagePopoverResult" => json!({
                     "ok": message_accessories::accept(message_accessories::POPOVER, &owner, &payload)
                 }),
@@ -1236,6 +1230,8 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         "audioNames",
         Function::new(ctx.clone(), audio_player::default_audio_names)?,
     )?;
+    host.set("soundpacks", Function::new(ctx.clone(), audio_player::soundpacks)?)?;
+    host.set("soundpackMap", Function::new(ctx.clone(), audio_player::soundpack_map)?)?;
     let owner = name.to_owned();
     host.set(
         "localSocketOp",
@@ -1405,12 +1401,14 @@ impl Drop for Engine {
         self.shared.settings.borrow_mut().clear();
         for loaded in &self.loaded {
             let name = loaded.plugin.name;
+            crate::components::settings::set_tab(name, false);
             crate::plugin_api::commands::clear_owner(name);
             crate::plugin_api::badges::clear_owner(name);
             crate::plugin_api::nickname_icons::clear_owner(name);
             crate::plugin_api::profile_sections::clear_owner(name);
             crate::plugin_api::member_list_decorators::clear_owner(name);
             crate::plugin_api::extensions::clear_owner(name);
+            crate::plugin_api::overlay::update(name, "[]");
             crate::plugin_api::notices::clear_owner(name);
             crate::api::styles::clear_owner(name);
             crate::plugin_api::audio_player::clear_owner(name);
@@ -1795,6 +1793,7 @@ impl Engine {
     }
 
     fn release(&self, name: &str) {
+        crate::components::settings::set_tab(name, false);
         for surface in crate::plugin_api::surface_classes::release(name) {
             super::send(Task::RefreshSurface {
                 owner: name.to_owned(),
@@ -1819,6 +1818,7 @@ impl Engine {
         crate::plugin_api::profile_sections::clear_owner(name);
         crate::plugin_api::member_list_decorators::clear_owner(name);
         crate::plugin_api::extensions::clear_owner(name);
+        crate::plugin_api::overlay::update(name, "[]");
         crate::plugin_api::notices::clear_owner(name);
         crate::api::styles::clear_owner(name);
         crate::plugin_api::audio_player::clear_owner(name);
@@ -1863,10 +1863,16 @@ impl Engine {
             .borrow_mut()
             .insert(self.loaded[index].plugin.name.to_owned());
         let started = self.call(index, TASK_LIMIT, |_, bridge| {
-            bridge.get::<_, Function>("start")?.call::<_, ()>(())
+            bridge.get::<_, Function>("start")?.call::<_, bool>(())
         });
-        if started.is_none() && self.loaded[index].running {
+        if !self.loaded[index].running {
+            return;
+        }
+        let Some(has_tab) = started else {
             return self.stop(index);
+        };
+        if has_tab {
+            crate::components::settings::set_tab(self.loaded[index].plugin.name, true);
         }
         #[cfg(windows)]
         self.refresh_toolbox(index);
@@ -1946,8 +1952,62 @@ impl Engine {
             if left.is_zero() {
                 break;
             }
+            let shared = Rc::clone(&self.shared);
+            let owner = self.loaded[index].plugin.name;
             let result = self.call(index, left, |_, bridge| {
+                let started = Instant::now();
+                let existing = (started < deadline && matches!(event, "equicord:send" | "equicord:edit")).then(|| {
+                    shared
+                        .timers
+                        .borrow()
+                        .range((started, 0)..(deadline, 0))
+                        .filter_map(|(&key, name)| (name == owner).then_some(key))
+                        .collect::<std::collections::BTreeSet<_>>()
+                });
+                let replies = existing.as_ref().map(|_| {
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    shared.message_replies.replace(Some(sender));
+                    receiver
+                });
                 let value: JsValue = bridge.get::<_, Function>("before")?.call((event, data.as_str()))?;
+                let value = match value.as_promise() {
+                    Some(promise) => loop {
+                        match promise.finish::<JsValue>() {
+                            Err(rquickjs::Error::WouldBlock)
+                                if let (Some(existing), Some(replies)) = (&existing, &replies) =>
+                            {
+                                let timer = shared
+                                    .timers
+                                    .borrow()
+                                    .range((started, 0)..)
+                                    .take_while(|((at, _), _)| *at < deadline)
+                                    .find_map(|(&key, name)| {
+                                        (name == owner && !existing.contains(&key)).then_some(key)
+                                    });
+                                let until = timer.map_or(deadline, |(at, _)| at);
+                                let reply = replies.recv_timeout(until.saturating_duration_since(Instant::now()));
+                                if Instant::now() >= deadline {
+                                    return Ok(Verdict::Pass);
+                                }
+                                if let Ok(mut reply) = reply
+                                    && let Some(Task::Settled { id, json, .. }) = reply.0.take()
+                                {
+                                    bridge
+                                        .get::<_, Function>("settled")?
+                                        .call::<_, ()>((id, json.as_str()))?;
+                                    continue;
+                                }
+                                let Some((at, id)) = timer else {
+                                    return Ok(Verdict::Pass);
+                                };
+                                shared.timers.borrow_mut().remove(&(at, id));
+                                bridge.get::<_, Function>("timer")?.call::<_, ()>((id,))?;
+                            }
+                            result => break result?,
+                        }
+                    },
+                    None => value,
+                };
                 if value.as_bool() == Some(false) {
                     return Ok(Verdict::Drop);
                 }
@@ -1956,6 +2016,7 @@ impl Engine {
                     None => Ok(Verdict::Pass),
                 }
             });
+            shared.message_replies.take();
             match result {
                 Some(Verdict::Drop) => return Verdict::Drop,
                 Some(Verdict::Replace(next)) => {
@@ -2204,6 +2265,41 @@ impl Engine {
                         log(&format!("plugins: reloaded {name}"));
                     }
                     None => log(&format!("plugins: unloaded {name}")),
+                }
+            }
+            Task::Image {
+                plugin,
+                id,
+                result,
+                slot,
+            } => {
+                drop(slot);
+                if let Some(index) = self
+                    .loaded
+                    .iter()
+                    .position(|loaded| loaded.running && loaded.plugin.name == plugin)
+                {
+                    self.call(index, TASK_LIMIT, |ctx, bridge| {
+                        let done = bridge.get::<_, Function>("imageDone")?;
+                        match result {
+                            Err(err) => done.call::<_, ()>((id, err)),
+                            Ok(Output::Bytes(bytes)) => done.call((id, (), TypedArray::new(ctx.clone(), bytes)?)),
+                            Ok(Output::Frames(frames)) => {
+                                let items = rquickjs::Array::new(ctx.clone())?;
+                                for (i, frame) in frames.into_iter().enumerate() {
+                                    let item = Object::new(ctx.clone())?;
+                                    let (ms, divisor) = frame.delay().numer_denom_ms();
+                                    item.set("delay", ms / divisor)?;
+                                    let image = frame.into_buffer();
+                                    item.set("width", image.width())?;
+                                    item.set("height", image.height())?;
+                                    item.set("data", TypedArray::new(ctx.clone(), image.into_raw())?)?;
+                                    items.set(i, item)?;
+                                }
+                                done.call((id, (), items))
+                            }
+                        }
+                    });
                 }
             }
             Task::Settled { plugin, id, json } => {

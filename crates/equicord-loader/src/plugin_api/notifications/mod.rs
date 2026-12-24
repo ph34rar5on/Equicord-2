@@ -44,6 +44,8 @@ extern "C-unwind" fn detour(app: *mut c_void) {
         show_queued(app);
     }
     super::self_video::watch(app);
+    #[cfg(not(windows))]
+    desktop::watch_focus(app);
     original(app);
     super::self_voice::watch(app);
 }
@@ -315,6 +317,7 @@ pub fn loaded_image(url: &str) -> Option<(&'static str, f32)> {
             .unwrap_or_else(|err| err.into_inner())
             .get_or_insert_default()
             .insert(url, Some(asset));
+        crate::components::gpui::redraw_workspace();
         let _ = crate::components::gpui::redraw_view();
     });
     None
@@ -362,7 +365,14 @@ pub fn show_clicking(data: &Value, click: card::Click) -> Option<u64> {
             _ => !card::focused(),
         };
     if native {
-        desktop::show(id, title, body, icon.or(image).map(str::to_owned), click);
+        desktop::show(
+            id,
+            title,
+            body,
+            icon.map(str::to_owned),
+            image.map(str::to_owned),
+            click,
+        );
         if !card::focused() {
             card::miss();
         }

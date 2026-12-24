@@ -496,6 +496,10 @@ extern "C-unwind" fn fit_rail_after_render(out: *mut u8, rail: usize, window: us
     let original: extern "C-unwind" fn(*mut u8, usize, usize, usize) -> *mut u8 =
         unsafe { std::mem::transmute(RAIL_RENDER_TRAMP.load(Ordering::Acquire)) };
     let rendered = original(out, rail, window, cx);
+    #[cfg(target_os = "macos")]
+    if gpui::is_ready() {
+        Gpui::capture_rail_view(window as *mut c_void);
+    }
     fit_rail(rail);
     rendered
 }
@@ -507,14 +511,13 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_fit_rail_after_render",
+    ".globl {eq_fit_rail_after_render}",
     ".p2align 2",
-    "_eq_fit_rail_after_render:",
+    "{eq_fit_rail_after_render}:",
     "    stp x29, x30, [sp, #-32]!",
     "    mov x29, sp",
     "    str x0, [sp, #16]",
-    "    adrp x16, {tramp}@PAGE",
-    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    crate::utils::arm64::load_trampoline!("{tramp}"),
     "    blr x16",
     "    ldr x0, [sp, #16]",
     "    bl {fit}",
@@ -522,6 +525,7 @@ core::arch::global_asm!(
     "    ret",
     tramp = sym RAIL_RENDER_TRAMP,
     fit = sym fit_rail,
+    eq_fit_rail_after_render = sym eq_fit_rail_after_render,
 );
 
 pub(crate) fn install_rail_fit(image: &Image) -> String {
@@ -619,7 +623,17 @@ fn on_server_list_right_click(arg: &'static str, _app: *mut c_void) {
     dispatch("equicord:extension-context", arg);
 }
 
-fn on_server_list_mouse_down(arg: &'static str, _app: *mut c_void) {
+static PRESSED: Mutex<Option<&'static str>> = Mutex::new(None);
+
+fn on_server_list_release(app: *mut c_void) {
+    if PRESSED.lock().unwrap_or_else(|err| err.into_inner()).take().is_some() {
+        Gpui::notify_current_view(app);
+    }
+}
+
+fn on_server_list_mouse_down(arg: &'static str, app: *mut c_void) {
+    *PRESSED.lock().unwrap_or_else(|err| err.into_inner()) = Some(arg);
+    Gpui::notify_current_view(app);
     dispatch("equicord:extension-mousedown", arg);
 }
 
@@ -852,8 +866,18 @@ fn wrap(out: *mut [u64; 4], position: Position, app: usize) -> usize {
                 .insert(key, arg);
             tile = g.attach_hover_id(tile, key, &HOVERED, on_server_list_hover);
         }
-        if entry.meta["mouseDown"].as_bool().unwrap_or(false) {
-            tile = g.attach_any_click(g.child(g.flex(g.div()), tile), arg, on_server_list_mouse_down);
+        let nudge = entry.meta["nudgeOnClick"].as_bool().unwrap_or(true);
+        if nudge || entry.meta["mouseDown"].as_bool().unwrap_or(false) {
+            let mut wrapper = g.flex(g.div());
+            if nudge && *PRESSED.lock().unwrap_or_else(|err| err.into_inner()) == Some(arg) {
+                wrapper = g.style(wrapper, |style| style.px::<1>(style.layout.inset, 1.0));
+            }
+            tile = g.attach_press(
+                g.child(wrapper, tile),
+                arg,
+                on_server_list_mouse_down,
+                on_server_list_release,
+            );
         }
 
         let mut row = g.style(g.flex(g.div()), |style| {
@@ -935,9 +959,9 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_rail_item_entry",
+    ".globl {eq_rail_item_entry}",
     ".p2align 2",
-    "_eq_rail_item_entry:",
+    "{eq_rail_item_entry}:",
     "    stp x29, x30, [sp, #-64]!",
     "    mov x29, sp",
     "    stp x19, x20, [sp, #16]",
@@ -948,8 +972,7 @@ core::arch::global_asm!(
     "    mov x21, x0",
     "    mov x22, x5",
     "    mov x23, x6",
-    "    adrp x16, {tramp}@PAGE",
-    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    crate::utils::arm64::load_trampoline!("{tramp}"),
     "    blr x16",
     "    mov x0, x19",
     "    mov x1, x20",
@@ -964,13 +987,14 @@ core::arch::global_asm!(
     "    ret",
     tramp = sym ITEM_TRAMP,
     post = sym eq_rail_item_post,
+    eq_rail_item_entry = sym eq_rail_item_entry,
 );
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
-    ".globl _eq_rail_add_entry",
+    ".globl {eq_rail_add_entry}",
     ".p2align 2",
-    "_eq_rail_add_entry:",
+    "{eq_rail_add_entry}:",
     "    stp x29, x30, [sp, #-64]!",
     "    mov x29, sp",
     "    stp x19, x20, [sp, #16]",
@@ -986,8 +1010,7 @@ core::arch::global_asm!(
     "    b.lo 1f",
     "    ldr w20, [x2]",
     "1:",
-    "    adrp x16, {tramp}@PAGE",
-    "    ldr x16, [x16, {tramp}@PAGEOFF]",
+    crate::utils::arm64::load_trampoline!("{tramp}"),
     "    blr x16",
     "    mov x0, x19",
     "    mov w1, w20",
@@ -1002,6 +1025,7 @@ core::arch::global_asm!(
     "    ret",
     tramp = sym ADD_TRAMP,
     post = sym eq_rail_add_post,
+    eq_rail_add_entry = sym eq_rail_add_entry,
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -1208,13 +1232,21 @@ mod tests {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
+            if variable == "EQUICORD_TEST_MACHO" && !image.arm64 {
+                let rail = super::locate_rail_render(&image).unwrap();
+                crate::utils::arguments::forwards(&image, rail, 4).unwrap();
+            }
             let mut pins = Pins::open(&image, "server_list");
             let found = |anchor, count| {
                 super::entry(&image, anchor, count)
                     .ok()
                     .map(|at| Address(at - image.base))
             };
-            pins.pin("item_renderer", found(b"rail-home", super::ITEM_ARGUMENTS));
+            let item = found(b"rail-home", super::ITEM_ARGUMENTS);
+            if image.arm64 && variable != "EQUICORD_TEST_MACHO" {
+                assert!(item.is_some(), "{variable}: missing main window capture");
+            }
+            pins.pin("item_renderer", item);
             pins.pin("renderer", found(b"rail-add-menu", super::ADD_ARGUMENTS));
             let list = super::list(&image).ok();
             pins.pin("list_offset", list.map(|list| Offset(list.field)));

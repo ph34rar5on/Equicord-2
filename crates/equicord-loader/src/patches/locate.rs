@@ -66,7 +66,16 @@ pub(super) fn box_pool_click_field(
     for &site in callers {
         let mut field = None;
         let mut mutable = if image.arm64 { None } else { Some(make_mut) };
-        let stored = flow::walk(image, site, site + 0x60, |insn, state| {
+        // Linux can load the message's vtable before the call.
+        let start = if image.arm64 {
+            site
+        } else {
+            image.function_start(site).unwrap_or(site)
+        };
+        let stored = flow::walk(image, start, site + 0x60, |insn, state| {
+            if insn.at < site {
+                return ControlFlow::Continue(());
+            }
             if let Op::Call(Target::Direct(callee)) = insn.op
                 && image.arm64
                 && state.argument(0) == Value::Returned(Some(make_mut))
@@ -113,7 +122,7 @@ pub(super) fn box_pool_click_field(
 }
 
 /// Follow up to 3 unconditional tail-jump thunks.
-pub(super) fn follow_tail_branches(image: &Image, mut func: usize) -> usize {
+pub(crate) fn follow_tail_branches(image: &Image, mut func: usize) -> usize {
     for _ in 0..3 {
         let Some((start, end)) = image.function_bounds(func) else {
             break;

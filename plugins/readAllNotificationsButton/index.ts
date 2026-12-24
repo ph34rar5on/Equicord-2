@@ -25,7 +25,7 @@ async function readAll(): Promise<void> {
         return;
     }
 
-    const unread = equicord.stores.unreadChannels();
+    const unread = equicord.stores.unreadChannels().filter(ack => ack.guild_id);
     if (!unread.length) return;
     const userId = UserStore.getCurrentUser()?.id;
     const run = activeRun = Symbol();
@@ -41,7 +41,7 @@ async function readAll(): Promise<void> {
                 try {
                     const { headers } = await RestAPI.post({
                         url: "/read-states/ack-bulk",
-                        body: { read_states: batch.map(ack => ({ ...ack, read_state_type: 0 })) },
+                        body: { read_states: batch.map(({ channel_id, message_id }) => ({ channel_id, message_id, read_state_type: 0 })) },
                     });
                     if (activeRun !== run) return;
                     if (i + BATCH_SIZE < unread.length) {
@@ -107,7 +107,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "ReadAllNotificationsButton",
-    description: "Mark server and direct messages as read with one click.",
+    description: "Read all server notifications with a single button click!",
     authors: [Devs.kemo, EquicordDevs.KrystalSkull],
     isVencord: true,
     tags: ["Notifications", "Shortcuts"],
