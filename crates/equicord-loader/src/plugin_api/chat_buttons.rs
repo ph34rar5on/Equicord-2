@@ -910,6 +910,12 @@ fn action_row(image: &Image) -> Result<Row, String> {
     })
 }
 
+// The composer render's caller on arm64: `(pane, channel, props, window, cx)`, all in registers.
+#[cfg(any(test, target_arch = "aarch64"))]
+fn composer_context(image: &Image, caller: usize) -> Result<(), String> {
+    arguments::forwards(image, caller, 5).map_err(|err| err.describe("composer render caller"))
+}
+
 fn x86_append(
     image: &Image,
     abi: Abi,
@@ -1138,35 +1144,68 @@ fn arm64_append(
 #[cfg(target_arch = "aarch64")]
 unsafe extern "C" {
     fn eq_composer_entry();
+    fn eq_composer_pane_entry();
+}
+
+// The first entry only notes the channel and keeps every register. The second also calls the original and then
+// hands the pane (x0), the channel (x1) and the Context (x4) on, with the output pointer in x8 left alone.
+#[cfg(target_arch = "aarch64")]
+macro_rules! composer_entries {
+    ($prefix:literal, $page:literal, $low:literal, $low_end:literal) => {
+        core::arch::global_asm!(
+            concat!(".globl ", $prefix, "eq_composer_entry"),
+            ".p2align 2",
+            concat!($prefix, "eq_composer_entry:"),
+            concat!("adrp x16, {channel}", $page),
+            concat!("str x1, [x16, ", $low, "{channel}", $low_end, "]"),
+            concat!("adrp x16, {tramp}", $page),
+            concat!("ldr x16, [x16, ", $low, "{tramp}", $low_end, "]"),
+            "br x16",
+            concat!(".globl ", $prefix, "eq_composer_pane_entry"),
+            ".p2align 2",
+            concat!($prefix, "eq_composer_pane_entry:"),
+            ".cfi_startproc",
+            "stp x29, x30, [sp, #-64]!",
+            ".cfi_def_cfa_offset 64",
+            ".cfi_offset x29, -64",
+            ".cfi_offset x30, -56",
+            "mov x29, sp",
+            ".cfi_def_cfa_register x29",
+            "stp x0, x1, [sp, #16]",
+            "str x4, [sp, #32]",
+            concat!("adrp x16, {channel}", $page),
+            concat!("str x1, [x16, ", $low, "{channel}", $low_end, "]"),
+            concat!("adrp x16, {tramp}", $page),
+            concat!("ldr x16, [x16, ", $low, "{tramp}", $low_end, "]"),
+            "blr x16",
+            "stp x0, x1, [sp, #48]",
+            "ldp x0, x1, [sp, #16]",
+            "ldr x2, [sp, #32]",
+            "bl {built}",
+            "ldp x0, x1, [sp, #48]",
+            "ldp x29, x30, [sp], #64",
+            ".cfi_def_cfa sp, 0",
+            ".cfi_restore x29",
+            ".cfi_restore x30",
+            "ret",
+            ".cfi_endproc",
+            channel = sym COMPOSER_CHANNEL,
+            tramp = sym COMPOSER_TRAMP,
+            built = sym composer_built,
+        );
+    };
 }
 
 #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
-core::arch::global_asm!(
-    ".globl eq_composer_entry",
-    ".p2align 2",
-    "eq_composer_entry:",
-    "    adrp x16, {channel}",
-    "    str x1, [x16, :lo12:{channel}]",
-    "    adrp x16, {tramp}",
-    "    ldr x16, [x16, :lo12:{tramp}]",
-    "    br x16",
-    channel = sym COMPOSER_CHANNEL,
-    tramp = sym COMPOSER_TRAMP,
-);
-
+composer_entries!("", "", ":lo12:", "");
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-core::arch::global_asm!(
-    ".globl _eq_composer_entry",
-    ".p2align 2",
-    "_eq_composer_entry:",
-    "    adrp x16, {channel}@PAGE",
-    "    str x1, [x16, {channel}@PAGEOFF]",
-    "    adrp x16, {tramp}@PAGE",
-    "    ldr x16, [x16, {tramp}@PAGEOFF]",
-    "    br x16",
-    channel = sym COMPOSER_CHANNEL,
-    tramp = sym COMPOSER_TRAMP,
-);
+composer_entries!("_", "@PAGE", "", "@PAGEOFF");
+
+#[cfg(target_arch = "aarch64")]
+extern "C-unwind" fn composer_built(pane: usize, channel: u64, cx: usize) {
+    // SAFETY: Phoenix built the composer from this pane and its Context on the main thread.
+    let _ = std::panic::catch_unwind(|| unsafe { super::composer::remember(pane, channel, cx) });
+}
 
 #[cfg(target_arch = "x86_64")]
 type Compose = extern "C-unwind" fn(usize, usize, u64, usize, usize, usize) -> usize;
@@ -1275,7 +1314,13 @@ pub fn install(image: &Image) -> String {
         Err(err) => return format!("chat_bar: {err}"),
     };
     #[cfg(target_arch = "aarch64")]
-    let compose = eq_composer_entry as *const () as usize;
+    let compose = match composer_context(image, row.caller) {
+        Ok(()) => eq_composer_pane_entry as *const () as usize,
+        Err(err) => {
+            crate::log(&format!("chat_bar: no pane for the composer, {err}"));
+            eq_composer_entry as *const () as usize
+        }
+    };
     #[cfg(target_arch = "x86_64")]
     let compose = compose as *const () as usize;
     let append = append as *const () as usize;
@@ -1289,7 +1334,8 @@ pub fn install(image: &Image) -> String {
         append
     };
     // SAFETY: `row.caller` is the composer render's only caller. On x86-64 it reads the six arguments the
-    // detour forwards, on arm64 `_eq_composer_entry` keeps every register.
+    // detour forwards, on arm64 the first entry keeps every register and the second is used only for a caller
+    // that takes its arguments in registers.
     let hook = match unsafe { Hook::install(row.caller, compose, &COMPOSER_TRAMP) } {
         Ok(h) => h,
         Err(err) => return format!("chat_bar: hook install failed at {:#x}: {err}", row.caller),
@@ -1395,6 +1441,28 @@ mod tests {
         entries[0].meta["chatBarButtonWrapper"]["open"] = json!(true);
         assert_eq!(super::split_wrappers(entries, true).1.len(), 1);
     }
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn the_pane_entry_keeps_the_arguments_and_the_output_and_can_be_unwound_through() {
+        use std::sync::atomic::Ordering;
+        #[repr(C)]
+        #[derive(Debug, PartialEq)]
+        struct Built([usize; 7]);
+        type Compose = unsafe extern "C-unwind" fn(usize, u64, usize, usize, usize) -> Built;
+        extern "C-unwind" fn original(pane: usize, channel: u64, props: usize, window: usize, cx: usize) -> Built {
+            assert!(cx != 0, "a panic in Phoenix");
+            Built([pane, channel as usize, props, window, cx, 6, 7])
+        }
+        super::COMPOSER_TRAMP.store(original as *const () as usize, Ordering::Release);
+        // SAFETY: the entry has the type of the original it forwards to.
+        unsafe {
+            let entry: Compose = std::mem::transmute(super::eq_composer_pane_entry as *const ());
+            assert_eq!(entry(1, 2, 3, 4, 5), Built([1, 2, 3, 4, 5, 6, 7]));
+            assert_eq!(super::COMPOSER_CHANNEL.swap(0, Ordering::Relaxed), 2);
+            assert!(std::panic::catch_unwind(|| entry(1, 2, 3, 4, 0)).is_err());
+        }
+    }
+
     #[test]
     fn locates_the_composer_action_row() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
@@ -1407,6 +1475,9 @@ mod tests {
             pins.address("caller", row.caller);
             pins.address("action_row", row.site);
             pins.address("append", row.append);
+            if image.arm64 {
+                super::composer_context(&image, row.caller).expect("composer context");
+            }
             if let Some(layout) = row.children {
                 pins.pin("children_offset", crate::utils::pins::Offset(layout.field));
                 pins.address("send_vtable", layout.send);

@@ -20,7 +20,7 @@ use crate::plugin_api::{extensions, notifications};
 use crate::plugins::natives;
 use crate::utils::flow::{self, Holder};
 use crate::utils::image::{Image, Slots};
-use crate::utils::ops::{self, Mem, Op, Operand, Target};
+use crate::utils::ops::{self, Cond, Mem, Op, Operand, Target};
 
 const EDITOR_TYPE: &[u8] = b"mana_gpui::components::rich_text::state::RichTextState";
 const PASTE_PLAIN_ID: &[u8] = b"paste-as-plain-text";
@@ -87,6 +87,14 @@ fn loaded(value: flow::Value, holder: Holder) -> Option<(i64, u8)> {
     }
 }
 
+// A call too far for a `bl` goes through an island, a function that is only `b target`.
+fn through_island(image: &Image, site: usize) -> Vec<usize> {
+    match image.function_bounds(site) {
+        Some((start, end)) if image.arm64 && start == site && end == site + 4 => image.callers(start),
+        _ => vec![site],
+    }
+}
+
 fn locate(image: &Image) -> Result<Fields, String> {
     let mut entries: Vec<usize> = image
         .functions_at_column(b"ops/typing.rs", 14)
@@ -101,6 +109,7 @@ fn locate(image: &Image) -> Result<Fields, String> {
     let mut found: Vec<Fields> = image
         .callers(entry)
         .into_iter()
+        .flat_map(|site| through_island(image, site))
         .filter_map(|site| image.function_start(site))
         .filter(|caller| named.contains(caller))
         .filter_map(|caller| {
@@ -133,10 +142,14 @@ fn locate(image: &Image) -> Result<Fields, String> {
                             call = Some((target, editor as usize, entities));
                         }
                     }
-                    (Op::Load { mem, size: 8, .. }, Some((lookup, ..))) => {
+                    (Op::Load { mem, pair, size: 8, .. }, Some((lookup, ..))) => {
                         let Some((offset, 8)) = loaded(state.load(mem, 0, 8), Holder::Returned(Some(lookup))) else {
                             return ControlFlow::Continue(());
                         };
+                        if pair.is_some() {
+                            text = Some(offset);
+                            return ControlFlow::Break(());
+                        }
                         match text {
                             Some(pointer) if offset == pointer + 8 => return ControlFlow::Break(()),
                             _ => text = Some(offset),
@@ -174,17 +187,27 @@ fn locate_edits(image: &Image, text: usize) -> Result<Edits, String> {
         .function_start(site)
         .ok_or("the paste-as-plain-text id is in no function")?;
     // The menu takes the handler's address just before the row's id, the ELF out of its GOT.
-    let handler = ops::code(image, menu, site)
+    let handlers: Vec<usize> = if image.arm64 {
+        flow::addresses(image, menu, site)
+            .into_iter()
+            .map(|(_, target)| target)
+            .collect()
+    } else {
+        ops::code(image, menu, site)
+            .into_iter()
+            .filter_map(|insn| match insn.op {
+                Op::Address { target, .. } => Some(target),
+                Op::Load {
+                    mem: Mem { base: None, offset, .. },
+                    size: 8,
+                    ..
+                } => image.read_uint(offset as usize, 8),
+                _ => None,
+            })
+            .collect()
+    };
+    let handler = handlers
         .into_iter()
-        .filter_map(|insn| match insn.op {
-            Op::Address { target, .. } => Some(target),
-            Op::Load {
-                mem: Mem { base: None, offset, .. },
-                size: 8,
-                ..
-            } => image.read_uint(offset as usize, 8),
-            _ => None,
-        })
         .rfind(|&target| image.function_start(target) == Some(target))
         .ok_or("no handler before the paste-as-plain-text id")?;
     // It replaces the marked range when the tag is set and the selection otherwise, `(state, start, end, ...)`.
@@ -195,6 +218,19 @@ fn locate_edits(image: &Image, text: usize) -> Result<Edits, String> {
     let mut tag = None;
     let edits = flow::walk(image, start, end, |insn, state| {
         match insn.op {
+            // arm64 selects each field's offset on the tag instead of branching to a load of it.
+            Op::Select { yes, no, .. } if image.arm64 => {
+                if let Some(test) = state.test(insn)
+                    && test.rhs == flow::Value::Constant(0)
+                    && test.cond == Cond::NotEqual
+                    && let Some((offset, _)) = loaded(test.lhs, Holder::Argument(0))
+                    && let (flow::Value::Constant(marked), flow::Value::Constant(selection)) =
+                        (state.operand(yes), state.operand(no))
+                {
+                    tag = Some(offset as usize);
+                    fields.extend([marked as usize, selection as usize]);
+                }
+            }
             Op::Add { src, imm, .. } if state.value(src) == flow::Value::Argument(0) => fields.push(imm as usize),
             Op::Compare {
                 lhs: Operand::Mem(mem),
@@ -233,10 +269,11 @@ fn locate_edits(image: &Image, text: usize) -> Result<Edits, String> {
         .ok_or("the replace call has no bounds")?;
     let mut loads = Vec::new();
     flow::walk(image, start, end, |insn, state| {
-        if let Op::Load { mem, size: 8, .. } = insn.op
+        if let Op::Load { mem, pair, size: 8, .. } = insn.op
             && let Some((offset, 8)) = loaded(state.load(mem, 0, 8), Holder::Argument(0))
         {
             loads.push(offset as usize);
+            loads.extend(pair.map(|_| offset as usize + 8));
         }
         match loads.len() {
             2 => ControlFlow::Break(()),
@@ -255,7 +292,6 @@ fn locate_edits(image: &Image, text: usize) -> Result<Edits, String> {
 /// # Safety
 ///
 /// `pane` is the ChatPaneView and `cx` its Context the composer builder was called with, on the main thread.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
     let Some(fields) = FIELDS.get() else { return };
     if channel == 0 {
@@ -482,9 +518,6 @@ pub fn install(image: &Image) -> String {
             })
             .collect())
     });
-    if !cfg!(target_arch = "x86_64") {
-        return "composer: drafts only from drafts.json, the chat bar hook passes no pane on arm64".to_owned();
-    }
     let fields = match locate(image) {
         Ok(fields) => FIELDS.get_or_init(|| fields),
         Err(error) => return format!("composer: drafts only from drafts.json, {error}"),
@@ -536,9 +569,6 @@ mod tests {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
                 continue;
             };
-            if image.arm64 {
-                continue;
-            }
             let fields = super::locate(&image).unwrap_or_else(|error| panic!("{variable}: {error}"));
             let mut pins = Pins::open(&image, "composer");
             pins.pin("pane_editor_offset", Offset(fields.editor));
