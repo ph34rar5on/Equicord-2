@@ -191,6 +191,7 @@ fn run(command: &mut Command) -> Result<Vec<u8>, String> {
 }
 
 const LIBRARY: &str = "Contents/Frameworks/libequicord.dylib";
+const CODE_RESOURCES: &str = "Contents/_CodeSignature/CodeResources";
 const RECORD_MAX: u64 = 8192;
 
 struct Bundle {
@@ -536,22 +537,103 @@ fn copy_bundle(source: &Path, target: &Path) -> Result<(), String> {
     run(Command::new("/usr/bin/ditto").arg(source).arg(target)).map(drop)
 }
 
-fn exchange(first: &Path, second: &Path) -> Result<(), String> {
+fn exchange(first: &Path, second: &Path) -> std::io::Result<()> {
     use std::ffi::{CString, c_char, c_int};
     unsafe extern "C" {
         fn renamex_np(first: *const c_char, second: *const c_char, flags: u32) -> c_int;
     }
     const RENAME_SWAP: u32 = 2;
-    let first = CString::new(first.as_os_str().as_bytes()).map_err(|err| err.to_string())?;
-    let second = CString::new(second.as_os_str().as_bytes()).map_err(|err| err.to_string())?;
+    let first = CString::new(first.as_os_str().as_bytes())?;
+    let second = CString::new(second.as_os_str().as_bytes())?;
     // SAFETY: both paths are live null-terminated strings, and RENAME_SWAP atomically exchanges existing entries.
     if unsafe { renamex_np(first.as_ptr(), second.as_ptr(), RENAME_SWAP) } != 0 {
-        return Err(format!(
-            "could not exchange the app bundles: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+// Trades one file between two bundles, also when only one of them has it. Doing it twice undoes it.
+fn trade(live: &Path, staged: &Path) -> Result<(), String> {
+    let place = |from: &Path, to: &Path| {
+        let (Some(source), Some(target)) = (from.parent(), to.parent()) else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        if !target.is_dir() {
+            std::fs::create_dir(target)?;
+            std::fs::set_permissions(target, std::fs::metadata(source)?.permissions())?;
+        }
+        std::fs::rename(from, to)?;
+        // Only an empty folder goes, which is one an install made for its library.
+        let _ = std::fs::remove_dir(source);
+        Ok(())
+    };
+    match (entry_exists(live)?, entry_exists(staged)?) {
+        (true, true) => exchange(live, staged),
+        (true, false) => place(live, staged),
+        (false, true) => place(staged, live),
+        (false, false) => Ok(()),
+    }
+    .map_err(|err| match err.kind() {
+        std::io::ErrorKind::PermissionDenied => format!(
+            "macOS did not allow a change to {}: {err}. If you want to allow it, turn on the app you run this from under System Settings > Privacy & Security > App Management, then run this again",
+            live.display()
+        ),
+        _ => format!("could not replace {}: {err}", live.display()),
+    })
+}
+
+// macOS ties its access grants to the app folder itself. A replaced folder loses them, and
+// notifications with them, so only the files an install changes are traded.
+fn promote(bundle: &Bundle, staged: &Path, expected: &Stamp) -> Result<(), String> {
+    let files = [Path::new(LIBRARY), Path::new(CODE_RESOURCES), &bundle.executable];
+    let undo = |done: usize, err: String| {
+        for file in files[..done].iter().rev() {
+            trade(&bundle.app.join(file), &staged.join(file))
+                .map_err(|undo| format!("{err}. Putting the files back failed too: {undo}"))?;
+        }
+        Err(format!("{err}. Nothing was changed"))
+    };
+    for (done, file) in files.iter().enumerate() {
+        if let Err(err) = trade(&bundle.app.join(file), &staged.join(file)) {
+            return undo(done, err);
+        }
+    }
+    match Stamp::read(bundle, &bundle.app) {
+        Ok(stamp) if stamp == *expected => Ok(()),
+        Ok(_) => undo(
+            files.len(),
+            format!("{} does not match the prepared app", bundle.app.display()),
+        ),
+        Err(err) => undo(files.len(), err),
+    }
+}
+
+fn restore_original(
+    bundle: &Bundle,
+    exe: &Path,
+    record: &Record,
+    verify_original: impl Fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let original = bundle.backup.join("original.app");
+    if Stamp::read(bundle, &original)? != record.original {
+        return Err(format!("{} no longer matches the original backup", original.display()));
+    }
+    verify_original(&original)?;
+    let staged = bundle.backup.join("staged.app");
+    remove_tree(&staged)?;
+    copy_bundle(&original, &staged)?;
+    refuse_running(exe)?;
+    promote(bundle, &staged, &record.original)?;
+    remove_tree(&staged)
+}
+
+fn remove_tree(path: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("could not remove {}: {err}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn refuse_running(exe: &Path) -> Result<(), String> {
@@ -673,12 +755,7 @@ fn restore_older_install(
         None
     };
     let restored = backup.join("restored.app");
-    if entry_exists(&restored)? {
-        return Err(format!(
-            "{} is left from an interrupted restore, leaving everything untouched",
-            restored.display()
-        ));
-    }
+    remove_tree(&restored)?;
     let current = Stamp::read(bundle, &bundle.app)?;
     let replaced = (|| {
         copy_bundle(&bundle.app, &restored)?;
@@ -692,7 +769,7 @@ fn restore_older_install(
             _ => Ok(()),
         };
         write(restored.join(&bundle.executable), &data)?;
-        let sealed = restored.join("Contents/_CodeSignature/CodeResources");
+        let sealed = restored.join(CODE_RESOURCES);
         match &resources {
             Some(resources) => write(sealed, resources)?,
             None => remove(sealed)?,
@@ -705,8 +782,9 @@ fn restore_older_install(
         if Stamp::read(bundle, &bundle.app)? != current {
             return Err("the live app changed while its original was restored, leaving it untouched".to_owned());
         }
+        let original = Stamp::read(bundle, &restored)?;
         refuse_running(exe)?;
-        exchange(&bundle.app, &restored)
+        promote(bundle, &restored, &original)
     })();
     if let Err(err) = replaced {
         let _ = std::fs::remove_dir_all(&restored);
@@ -781,19 +859,15 @@ fn install_with(
             return Err(err);
         }
     }
-    let mut preserve_staging = false;
     let result = (|| {
+        let staged = bundle.backup.join("staged.app");
+        // Left by an install or removal that was cut off, so the live app can hold files of both.
+        if entry_exists(&staged)? {
+            restore_original(&bundle, exe, &Record::read(&bundle)?, &verify_original)?;
+        }
         let (mut record, current) = checked_record(&bundle)?;
         let mut data = read_file(exe, EXE_MAX)?;
         let spots = missing(&data).map_err(|err| format!("{}: {err}", exe.display()))?;
-        let staged = bundle.backup.join("staged.app");
-        let previous = bundle.backup.join("previous.app");
-        if entry_exists(&staged)? || entry_exists(&previous)? {
-            return Err(format!(
-                "{} contains an interrupted operation, restore it before retrying",
-                bundle.backup.display()
-            ));
-        }
         if record
             .installed
             .iter()
@@ -829,32 +903,19 @@ fn install_with(
             }
             refuse_running(exe)?;
             bundle.launcher_ready()?;
-            exchange(&bundle.app, &staged)?;
-            if Stamp::read(&bundle, &bundle.app).ok().as_ref() != Some(&next) {
-                exchange(&bundle.app, &staged)?;
-                preserve_staging = true;
-                return Err(
-                    "the promoted app changed, restored the previous app and retained staging for review".to_owned(),
-                );
-            }
+            promote(&bundle, &staged, &next)?;
             record.installed = vec![(next, library_hash.clone())];
             record.write(&bundle)?;
             Ok(Patched::Now)
         })();
-        if staged.is_dir()
-            && !preserve_staging
-            && let Err(err) = std::fs::remove_dir_all(&staged)
-        {
-            return Err(format!(
-                "could not clean the staged operation at {}: {err}",
-                staged.display()
-            ));
+        // A live app that is neither version still needs the staged files' marker for the next run.
+        if prepared.is_ok() || checked_record(&bundle).is_ok() {
+            remove_tree(&staged)?;
         }
         prepared
     })();
     if new_backup
         && result.is_err()
-        && !preserve_staging
         && let Ok((record, current)) = checked_record(&bundle)
         && current == record.original
     {
@@ -886,18 +947,12 @@ fn uninstall_with(exe: &Path, verify_original: impl Fn(&Path) -> Result<(), Stri
         }
         return Ok(false);
     }
-    let (record, current) = checked_record(&bundle)?;
-    let original = bundle.backup.join("original.app");
-    verify_original(&original)?;
-    if Stamp::read(&bundle, &bundle.app)? != current {
-        return Err("the installed app changed during removal, leaving it untouched".to_owned());
-    }
-    refuse_running(exe)?;
-    exchange(&bundle.app, &original)?;
-    if Stamp::read(&bundle, &bundle.app).ok().as_ref() != Some(&record.original) {
-        exchange(&bundle.app, &original)?;
-        return Err("the restored app changed, returned the installed copy to its original path".to_owned());
-    }
+    let record = if entry_exists(&bundle.backup.join("staged.app"))? {
+        Record::read(&bundle)?
+    } else {
+        checked_record(&bundle)?.0
+    };
+    restore_original(&bundle, exe, &record, verify_original)?;
     std::fs::remove_dir_all(&bundle.backup).map_err(|err| {
         format!(
             "Phoenix is restored, but could not remove {}: {err}",
@@ -1228,6 +1283,68 @@ mod tests {
         assert!(backup.join("Discord.orig").is_file());
         assert!(backup.join("CodeResources.orig").is_file());
         assert!(!backup.join("restored.app").exists());
+    }
+
+    #[test]
+    fn installing_and_removing_keep_the_app_folder_itself() {
+        let fixture = Fixture::new("same-folder");
+        let app = fixture.bundle().app;
+        let folder = std::fs::metadata(&app).unwrap().ino();
+        assert!(matches!(fixture.install(), Ok(Patched::Now)));
+        assert_eq!(std::fs::metadata(&app).unwrap().ino(), folder);
+        assert!(uninstall_with(&fixture.exe, |_| Ok(())).unwrap());
+        assert_eq!(std::fs::metadata(&app).unwrap().ino(), folder);
+        older_install(&fixture);
+        assert!(matches!(fixture.install(), Ok(Patched::Now)));
+        assert_eq!(std::fs::metadata(&app).unwrap().ino(), folder);
+    }
+
+    fn cut_off_install(fixture: &Fixture) {
+        assert!(matches!(fixture.install(), Ok(Patched::Now)));
+        let bundle = fixture.bundle();
+        let staged = bundle.backup.join("staged.app");
+        copy_bundle(&bundle.backup.join("original.app"), &staged).unwrap();
+        trade(&bundle.app.join(LIBRARY), &staged.join(LIBRARY)).unwrap();
+    }
+
+    #[test]
+    fn a_cut_off_install_is_finished_by_the_next_one_or_removed() {
+        let fixture = Fixture::new("cut-off");
+        let original = fixture.stamp();
+        cut_off_install(&fixture);
+        assert!(matches!(fixture.install(), Ok(Patched::Now)));
+        assert!(fixture.bundle().app.join(LIBRARY).is_file());
+        assert!(!fixture.bundle().backup.join("staged.app").exists());
+        assert!(uninstall_with(&fixture.exe, |_| Ok(())).unwrap());
+        assert_eq!(fixture.stamp(), original);
+        cut_off_install(&fixture);
+        assert!(uninstall_with(&fixture.exe, |_| Ok(())).unwrap());
+        assert_eq!(fixture.stamp(), original);
+    }
+
+    #[test]
+    fn a_cut_off_install_with_other_changes_is_left_alone() {
+        let fixture = Fixture::new("cut-off-changed");
+        cut_off_install(&fixture);
+        std::fs::write(fixture.bundle().app.join("Contents/Resources/asset"), b"changed").unwrap();
+        let changed = fixture.stamp();
+        assert!(fixture.install().is_err());
+        assert!(uninstall_with(&fixture.exe, |_| Ok(())).is_err());
+        assert_eq!(fixture.stamp(), changed);
+    }
+
+    #[test]
+    fn a_promoted_app_that_does_not_match_gets_its_files_back() {
+        let fixture = Fixture::new("promotion-mismatch");
+        let bundle = fixture.bundle();
+        let before = fixture.stamp();
+        let staged = fixture.root.join("staged.app");
+        copy_bundle(&bundle.app, &staged).unwrap();
+        std::fs::create_dir(staged.join("Contents/Frameworks")).unwrap();
+        std::fs::write(staged.join(LIBRARY), b"loader").unwrap();
+        std::fs::write(staged.join(&bundle.executable), b"changed").unwrap();
+        assert!(promote(&bundle, &staged, &before).is_err());
+        assert_eq!(fixture.stamp(), before);
     }
 
     #[test]
