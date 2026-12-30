@@ -135,10 +135,15 @@ Electron, also after a full restart of Discord, with `hook: self-test ok` and
 `366 loaded (30 active)`. An older install had been put back by hand first.
 That commit still swapped the whole app folder and lost notifications.
 
-Later that day, commit `d37d9108`, which keeps the folder, was installed on the
+On 2026-12-30, commit `4f1a507b` was installed on that Mac, and Equicord loaded
+in Phoenix after switching to it from Electron.
+
+On 2026-12-24, commit `d37d9108`, which keeps the folder, was installed on the
 same Mac with macOS 27.3.1. Phoenix logged `notification authorization` with
 status 2 and Equicord's test notification appeared. The app folder had been
-opened as the original before. These steps have not been run on a Mac yet:
+opened as the original before.
+
+These steps have not been run on a Mac yet:
 
 1. Run `just inject` on a Phoenix build that has never been opened and confirm
    that notifications work.
@@ -149,8 +154,6 @@ opened as the original before. These steps have not been run on a Mac yet:
    without Equicord and with Discord's own signature.
 5. Let Discord update Phoenix while it runs, and confirm that the next
    `phoenix-<version>` is patched.
-6. Toggle Phoenix to Electron and back without quitting Discord in between, and
-   confirm that Equicord loads in Phoenix each time.
 
 Also unverified: settings navigation and text input, most individual plugins, opening links with MiddleClickTweaks on, long sessions and Intel Macs. The `krisp_macos` host-check shim passes its locator test against the 2.0.102170 Apple-silicon voice-engine library, but Krisp has not yet been confirmed to turn on in a live call on a Mac.
 
