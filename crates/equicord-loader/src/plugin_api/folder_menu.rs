@@ -6,12 +6,13 @@ static ROWS: AtomicUsize = AtomicUsize::new(0);
 static CLICK: AtomicUsize = AtomicUsize::new(0);
 static ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 
-fn callbacks(image: &Image, start: usize, end: usize) -> HashSet<(usize, usize)> {
+/// The boxed closures the function builds, as call entry and capture size, from `least` bytes up.
+pub(super) fn callbacks(image: &Image, start: usize, end: usize, least: usize) -> HashSet<(usize, usize)> {
     flow::addresses(image, start, end)
         .into_iter()
         .filter_map(|(_, table)| {
             let size = image.read_uint(table + 8, 8)?;
-            if !(32..=256).contains(&size) || image.read_uint(table + 16, 8)? != 8 {
+            if !(least..=256).contains(&size) || image.read_uint(table + 16, 8)? != 8 {
                 return None;
             }
             let callback = image.slot(table + 32, Slots::InCode)?;
@@ -48,10 +49,14 @@ pub(super) fn locate(image: &Image, leyline: &Leyline) -> Result<(usize, usize, 
         .only_caller(rows)
         .and_then(|at| image.function_bounds(at))
         .ok_or("no unique folder menu caller")?;
+    let abi = arguments::abi(image).map_err(|err| err.describe("folder menu"))?;
+    let output = flow::output_register(abi);
+    // x86 passes the output pointer as the first argument, arm64 leaves it out of the arguments.
+    let shift = u8::from(!image.arm64);
     flow::walk(image, start, end, |ins, state| {
         if callee(ins.op) == Some(rows)
-            && matches!(state.argument(0), Value::Stack(_))
-            && state.argument(2) == Value::Argument(1)
+            && matches!(state.value(output), Value::Stack(_))
+            && state.argument(1 + usize::from(shift)) == Value::Argument(shift)
         {
             return ControlFlow::Break(());
         }
@@ -64,17 +69,17 @@ pub(super) fn locate(image: &Image, leyline: &Leyline) -> Result<(usize, usize, 
         size,
     };
     let mut clicks = HashSet::new();
-    for (factory, capture_size) in callbacks(image, start, end) {
+    for (factory, capture_size) in callbacks(image, start, end, 32) {
         let Some((from, to)) = image.function_bounds(factory) else {
             continue;
         };
-        for (click, size) in callbacks(image, from, to) {
+        for (click, size) in callbacks(image, from, to, 32) {
             let captures = flow::walk(image, from, to, |ins, state| {
                 if let Op::Call(_) = ins.op
                     && let Value::Stack(base) = state.argument(0)
-                    && state.pointee(Value::Stack(base)) == field(2, 0, 16)
-                    && state.pointee(Value::Stack(base + 16)) == field(2, 16, 8)
-                    && state.pointee(Value::Stack(base + size as i64 - 8)) == field(1, capture_size as i64 - 8, 8)
+                    && state.pointee(Value::Stack(base)) == field(1 + shift, 0, 16)
+                    && state.pointee(Value::Stack(base + 16)) == field(1 + shift, 16, 8)
+                    && state.pointee(Value::Stack(base + size as i64 - 8)) == field(shift, capture_size as i64 - 8, 8)
                 {
                     return ControlFlow::Break(());
                 }
@@ -102,7 +107,7 @@ pub(super) fn locate(image: &Image, leyline: &Leyline) -> Result<(usize, usize, 
     let [(click, offset)] = clicks.into_iter().collect::<Vec<_>>()[..] else {
         return Err("no unique folder menu click".into());
     };
-    arguments::forwards(image, rows, 6).map_err(|err| err.describe("folder menu"))?;
+    arguments::forwards(image, rows, 5 + usize::from(shift)).map_err(|err| err.describe("folder menu"))?;
     arguments::forwards(image, click, 4).map_err(|err| err.describe("folder click"))?;
     Ok((rows, click, offset))
 }
@@ -114,12 +119,12 @@ pub(super) fn details(id: u64) -> MenuDetails {
     }
 }
 
-extern "C-unwind" fn rows(out: usize, cx: usize, id: u64, a3: usize, a4: usize, collapsed: u8) -> usize {
-    // SAFETY: the sole caller passes the output vector, context, folder id, two words and a flag.
-    let original: extern "C-unwind" fn(usize, usize, u64, usize, usize, u8) -> usize =
+extern "C-unwind" fn rows(cx: usize, id: u64, a3: usize, a4: usize, collapsed: u8) -> RawVecMenuEntry {
+    // SAFETY: the sole caller passes the context, folder id, two words and a flag, and takes the vector.
+    let original: extern "C-unwind" fn(usize, u64, usize, usize, u8) -> RawVecMenuEntry =
         unsafe { core::mem::transmute(ROWS.load(Ordering::Acquire)) };
-    let result = original(out, cx, id, a3, a4, collapsed);
-    append_leyline_items(out, "folder-context", details(id));
+    let mut result = original(cx, id, a3, a4, collapsed);
+    append_leyline_items(&mut result, "folder-context", details(id));
     result
 }
 

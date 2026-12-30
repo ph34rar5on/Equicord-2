@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::mem::{MaybeUninit, transmute};
+use std::ops::ControlFlow;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -7,6 +8,7 @@ use super::{LEYLINE, Leyline, LeylineRow, OUTSIDE_CODE_CALLS, RawVecMenuEntry, r
 use crate::api::{SharedString, settings_model};
 use crate::components::gpui;
 use crate::utils::arguments;
+use crate::utils::flow::{self, Value};
 use crate::utils::hook::{Hook, replace_direct_call};
 use crate::utils::image::Image;
 use crate::utils::ops::{self, Op, Operand};
@@ -22,7 +24,9 @@ struct Targets {
 fn locate(image: &Image) -> Result<Targets, String> {
     let anchor = gpui::anchor(image, b"UserSettingsMenu")?;
     let (menu, end) = image.function_bounds(anchor).ok_or("settings menu missing")?;
-    arguments::forwards(image, menu, 9).map_err(|err| err.describe("settings menu"))?;
+    // The output pointer is an argument on x86 only.
+    let output = usize::from(!image.arm64);
+    arguments::forwards(image, menu, 8 + output).map_err(|err| err.describe("settings menu"))?;
     let tables: Vec<_> = image
         .find(b"USER_SETTINGS_USER_SECTION")
         .into_iter()
@@ -44,12 +48,12 @@ fn locate(image: &Image) -> Result<Targets, String> {
             tables.len()
         ));
     };
-    arguments::forwards(image, sections, 2).map_err(|err| err.describe("settings sections"))?;
+    arguments::forwards(image, sections, 1 + output).map_err(|err| err.describe("settings sections"))?;
     let code = ops::code(image, site, end);
     let mut stride = false;
     let mut items = false;
     for ins in code.windows(2) {
-        if matches!(ins[0].op, Op::ShiftLeft { by: 6, .. }) {
+        if matches!(ins[0].op, Op::ShiftLeft { by: 6, .. } | Op::Index { shift: 6, .. }) {
             stride = true;
         }
         if let [Op::Load { mem: a, size: 8, .. }, Op::Load { mem: b, size: 8, .. }] = [ins[0].op, ins[1].op]
@@ -57,6 +61,17 @@ fn locate(image: &Image) -> Result<Targets, String> {
             && a.base.is_some()
             && a.offset == 48
             && b.offset == 56
+        {
+            items = true;
+        }
+        if let Op::Load {
+            pair: Some(_),
+            mem,
+            size: 8,
+            ..
+        } = ins[0].op
+            && mem.base.is_some()
+            && mem.offset == 48
         {
             items = true;
         }
@@ -75,6 +90,26 @@ fn locate(image: &Image) -> Result<Targets, String> {
             continue;
         }
         let mut kind = None;
+        if image.arm64 {
+            // Both constants reach the store and the multiply through a register.
+            flow::walk::<()>(image, start, end, |ins, state| {
+                match ins.op {
+                    Op::Store { src, size: 8, .. } => {
+                        if let Value::Constant(tag @ (4 | 5)) = state.operand(src) {
+                            kind = Some(tag as usize - 4);
+                        }
+                    }
+                    Op::Multiply { by, .. } => {
+                        if let (Some(index), Value::Constant(bytes)) = (kind, state.operand(by)) {
+                            sizes[index] = bytes as usize;
+                        }
+                    }
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            });
+            continue;
+        }
         for ins in ops::code(image, start, end) {
             match ins.op {
                 Op::Store {
@@ -239,8 +274,7 @@ impl Opening {
             let id = format!("{PREFIX}{index}");
             // SAFETY: the Leyline constructor fills one row from two borrowed strings, in a consumed separator slot.
             unsafe {
-                let new: extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) = transmute(leyline.row_new);
-                new(at(write), id.as_ptr(), id.len(), label.as_ptr(), label.len());
+                leyline.write_row(at(write), &id, label);
                 at(write).add(flag).write(1);
             }
             write += 1;
@@ -257,25 +291,79 @@ impl Opening {
     }
 }
 
-extern "C-unwind" fn sections(out: *mut RawVecMenuEntry, context: usize) -> *mut RawVecMenuEntry {
-    // SAFETY: locate verifies the section factory and its two arguments including the output vector.
-    let original: extern "C-unwind" fn(*mut RawVecMenuEntry, usize) -> *mut RawVecMenuEntry =
+extern "C-unwind" fn sections(context: usize) -> RawVecMenuEntry {
+    // SAFETY: locate verifies the section factory and its argument besides the output vector.
+    let original: extern "C-unwind" fn(usize) -> RawVecMenuEntry =
         unsafe { transmute(SECTIONS.load(Ordering::Acquire)) };
-    let result = original(out, context);
+    let list = original(context);
     if let Some(mut opening) = OPENING.take() {
-        // SAFETY: the factory just initialized this vector and the menu has not borrowed its records yet.
-        unsafe {
-            let list = &mut *out;
-            if list.len <= list.cap && list.len <= 12 && is_plausible_ptr(list.ptr as usize) {
-                opening.filter(std::slice::from_raw_parts_mut(list.ptr.cast(), list.len));
-            }
+        if list.len <= list.cap && list.len <= 12 && is_plausible_ptr(list.ptr as usize) {
+            // SAFETY: the factory just initialized this vector and the menu has not borrowed its records yet.
+            unsafe { opening.filter(std::slice::from_raw_parts_mut(list.ptr.cast(), list.len)) };
         }
         OPENING.set(Some(opening));
     }
-    result
+    list
 }
 
-type Menu = extern "C-unwind" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+/// Calls Phoenix's builder with the output pointer first.
+///
+/// # Safety
+///
+/// The arguments are those the builder was called with, or a path that outlives the call.
+#[cfg(target_arch = "x86_64")]
+unsafe fn build(args: [usize; 9]) -> usize {
+    type Menu = extern "C-unwind" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+    let [out, state, playgrounds, count, user, actions, path, len, app] = args;
+    // SAFETY: the builder forwards its output pointer, captured settings, optional submenu path and app.
+    let original: Menu = unsafe { transmute(MENU.load(Ordering::Acquire)) };
+    original(out, state, playgrounds, count, user, actions, path, len, app)
+}
+
+/// Calls Phoenix's builder, which takes the output pointer in x8.
+///
+/// # Safety
+///
+/// The arguments are those the builder was called with, or a path that outlives the call.
+#[cfg(target_arch = "aarch64")]
+unsafe fn build(args: [usize; 9]) -> usize {
+    let [out, rest @ ..] = args;
+    // SAFETY: the trampoline keeps the builder's ABI.
+    unsafe { crate::utils::arm64::call_sret(MENU.load(Ordering::Acquire), out as *mut u8, rest) };
+    out
+}
+
+// The size of the menu is not known here, so x8 goes on as the first argument of `menu` and the app on the stack.
+// ASM: Rust cannot name x8 without returning a type of the right size.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C-unwind" fn menu_entry() {
+    core::arch::naked_asm!(
+        ".cfi_startproc",
+        "stp x29, x30, [sp, #-16]!",
+        ".cfi_def_cfa_offset 16",
+        ".cfi_offset w30, -8",
+        ".cfi_offset w29, -16",
+        "mov x29, sp",
+        "sub sp, sp, #16",
+        ".cfi_def_cfa w29, 16",
+        "str x7, [sp]",
+        "mov x7, x6",
+        "mov x6, x5",
+        "mov x5, x4",
+        "mov x4, x3",
+        "mov x3, x2",
+        "mov x2, x1",
+        "mov x1, x0",
+        "mov x0, x8",
+        "bl {}",
+        "mov sp, x29",
+        "ldp x29, x30, [sp], #16",
+        "ret",
+        ".cfi_endproc",
+        sym menu,
+    );
+}
 
 fn section_path(path: &[u8]) -> Option<(usize, Option<&[u8]>)> {
     let mut parts = path.strip_prefix(PREFIX.as_bytes())?.splitn(2, |&byte| byte == b'/');
@@ -294,8 +382,8 @@ extern "C-unwind" fn menu(
     len: usize,
     app: usize,
 ) -> usize {
-    // SAFETY: the builder forwards its output pointer, captured settings, optional submenu path and app.
-    let original: Menu = unsafe { transmute(MENU.load(Ordering::Acquire)) };
+    // SAFETY: the arguments are the builder's own.
+    let unchanged = || unsafe { build([out, state, playgrounds, count, user, actions, path, len, app]) };
     let enabled = settings_model::get_or("plugins.BetterSettings.enabled", false)
         && settings_model::get_or("plugins.BetterSettings.organizeMenu", true);
     let Some((leyline, flag)) = LEYLINE
@@ -303,45 +391,29 @@ extern "C-unwind" fn menu(
         .filter(|_| enabled)
         .and_then(|rows| Some((rows, rows.submenu_flag?)))
     else {
-        return original(out, state, playgrounds, count, user, actions, path, len, app);
+        return unchanged();
     };
     let mut selected = None;
     if path != 0 {
         // SAFETY: the builder receives a borrowed UTF-8 path only for a submenu.
         let bytes = unsafe { std::slice::from_raw_parts(path as *const u8, len) };
         let Some((index, child)) = section_path(bytes) else {
-            return original(out, state, playgrounds, count, user, actions, path, len, app);
+            return unchanged();
         };
         selected = Some(index);
         if let Some(child) = child {
-            return original(
-                out,
-                state,
-                playgrounds,
-                count,
-                user,
-                actions,
-                child.as_ptr() as usize,
-                child.len(),
-                app,
-            );
+            let (path, len) = (child.as_ptr() as usize, child.len());
+            // SAFETY: only the path changed, to the end of the builder's own path.
+            return unsafe { build([out, state, playgrounds, count, user, actions, path, len, app]) };
         }
     }
     let previous = OPENING.replace(Some(Opening {
         selected,
         groups: Vec::new(),
     }));
-    let result = original(
-        out,
-        state,
-        playgrounds,
-        if selected.is_some() { 0 } else { count },
-        user,
-        actions,
-        0,
-        0,
-        app,
-    );
+    let count = if selected.is_some() { 0 } else { count };
+    // SAFETY: as above, without a path the builder makes the root menu.
+    let result = unsafe { build([out, state, playgrounds, count, user, actions, 0, 0, app]) };
     if let Some(opening) = OPENING.replace(previous) {
         // SAFETY: the finished settings menu starts with its owned vector of Leyline rows.
         unsafe { opening.organize(&mut *(out as *mut RawVecMenuEntry), leyline, flag) };
@@ -364,8 +436,12 @@ pub(super) fn install(image: &Image) -> Result<usize, String> {
             Ok(())
         },
     )?;
+    #[cfg(target_arch = "x86_64")]
+    let entry = menu as *const () as usize;
+    #[cfg(target_arch = "aarch64")]
+    let entry = menu_entry as *const () as usize;
     // SAFETY: the settings menu entry and the forwarded argument count were checked by locate.
-    let hook = unsafe { Hook::install(targets.menu, menu as *const () as usize, &MENU) }?;
+    let hook = unsafe { Hook::install(targets.menu, entry, &MENU) }?;
     std::mem::forget(hook);
     Ok(targets.menu)
 }
@@ -389,12 +465,14 @@ mod tests {
 
     #[test]
     fn section_rows_keep_native_pages_and_logout_at_the_root() {
-        extern "C" fn new(row: *mut u8, id: *const u8, len: usize, label: *const u8, bytes: usize) {
+        extern "C" fn new(id: *const u8, len: usize, label: *const u8, bytes: usize) -> LeylineRow {
+            let mut row = LeylineRow([0; super::super::LEYLINE_ROW_LIMIT]);
             // SAFETY: the fixture reserves 64 bytes for each string.
             unsafe {
-                ptr::copy_nonoverlapping(id, row, len.min(64));
-                ptr::copy_nonoverlapping(label, row.add(64), bytes.min(64));
+                ptr::copy_nonoverlapping(id, row.0.as_mut_ptr(), len.min(64));
+                ptr::copy_nonoverlapping(label, row.0.as_mut_ptr().add(64), bytes.min(64));
             }
+            row
         }
         let layout = Leyline {
             row_new: new as *const () as usize,
@@ -510,7 +588,7 @@ mod tests {
 
     #[test]
     fn locates_settings_menu_sections() {
-        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+        for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = load(variable) else {
                 continue;
             };
