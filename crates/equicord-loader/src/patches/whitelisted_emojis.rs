@@ -271,8 +271,11 @@ fn locate(image: &Image) -> Result<Targets, String> {
                 tone |= image.read(target + 2, 12) == Some(b"::skin-tone-");
                 custom |= image.read(target, 13) == Some(b"a\x01<\xc0\x01:\xc0\x01:\xc0\x01>\0");
             }
-            Op::Load { dst, mem, size, .. } => {
+            Op::Load { dst, pair, mem, size } => {
                 fields.insert((mem.base, mem.accessed(), size));
+                if pair.is_some() {
+                    fields.insert((mem.base, mem.accessed() + i64::from(size), size));
+                }
                 if mem.accessed() == 32 && size == 8 {
                     tag = Some((dst, mem.base));
                 }
@@ -293,6 +296,18 @@ fn locate(image: &Image) -> Result<Targets, String> {
         }
         ControlFlow::Continue(())
     });
+    if image.arm64 {
+        // The two format strings are put together from a page and an offset, so their references are looked up.
+        let formats = |text: &[u8], before: usize| {
+            image
+                .find(text)
+                .into_iter()
+                .flat_map(|at| image.lea_refs(at - before))
+                .any(|site| (extend..end).contains(&site))
+        };
+        tone = formats(b"::skin-tone-", 2);
+        custom = formats(b"\x01<\xc0\x01:\xc0\x01:\xc0\x01>\0", 0);
+    }
     if !tone || !custom || !unicode {
         return Err("unrecognized emoji result layout".into());
     }
@@ -386,7 +401,10 @@ fn locate(image: &Image) -> Result<Targets, String> {
 
 #[test]
 fn whitelisted_emojis_locates_the_emoji_sort_and_release() {
-    if let Some((_mem, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") {
+    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_MACHO"] {
+        let Some((_mem, image)) = crate::utils::image::testing::load(variable) else {
+            continue;
+        };
         let target = locate(&image).unwrap();
         let mut pins = crate::utils::pins::Pins::open(&image, "whitelisted_emojis");
         pins.address("sort", target.sort);

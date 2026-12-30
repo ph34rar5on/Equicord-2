@@ -167,7 +167,6 @@ fn emoji_ids<'a>(fields: &[Record<'a>]) -> Vec<&'a str> {
         .collect()
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn favorite_emojis() -> Vec<String> {
     let Ok(guard) = PROTO.read() else { return Vec::new() };
     let Some(bytes) = guard.as_ref() else { return Vec::new() };
@@ -348,7 +347,6 @@ mod tests {
         ));
         let value: Value = serde_json::from_str(&current()).unwrap();
         assert_eq!(value["favoriteEmojis"]["emojis"], json!(["123456789012345678", "👍"]));
-        #[cfg(all(windows, target_arch = "x86_64"))]
         assert_eq!(favorite_emojis(), ["123456789012345678", "👍"]);
         assert_eq!(value["emojiFrecency"]["emojis"]["👍"]["totalUses"], 5);
         assert_eq!(value["emojiReactionFrecency"]["emojis"]["👍"]["totalUses"], 9);
@@ -358,7 +356,6 @@ mod tests {
         );
         let value: Value = serde_json::from_str(&current()).unwrap();
         assert_eq!(value["favoriteEmojis"]["emojis"], json!([]));
-        #[cfg(all(windows, target_arch = "x86_64"))]
         assert!(favorite_emojis().is_empty());
         assert_eq!(value["emojiReactionFrecency"]["emojis"]["👍"]["totalUses"], 9);
         reset();

@@ -121,5 +121,5 @@ pub mod vc_double_click;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod vc_panel_settings;
 pub mod volume_booster;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub mod whitelisted_emojis;

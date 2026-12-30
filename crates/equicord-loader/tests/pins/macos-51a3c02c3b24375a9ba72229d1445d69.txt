@@ -753,3 +753,5 @@ vc_double_click.check = 0x3f5854c
 volume_booster.amp_to_perceptual = 0x926b7c0
 volume_booster.amplitude_sites = 2
 volume_booster.perceptual_sites = 5
+whitelisted_emojis.drop_slice = 0xc6cac70
+whitelisted_emojis.sort = 0xc6cbae4

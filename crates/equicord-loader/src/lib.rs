@@ -278,7 +278,10 @@ fn on_attach() {
         status.push(patches::middle_click_tweaks::install_keyboard(host));
         status.push(patches::better_gif_picker::install(host));
         status.push(patches::better_plus_reacts::install(host));
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(
+            all(windows, target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
         status.push(patches::whitelisted_emojis::install(host));
         status.push(patches::better_poll_details::install(host));
         status.push(patches::better_search::install(host));
