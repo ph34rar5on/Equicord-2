@@ -15,8 +15,12 @@ directly inside a native app's `Contents/MacOS`, without symlink escapes.
 The native executable gains a dependency on its own
 `Contents/Frameworks/libequicord.dylib`. The normal launcher, Electron's mod
 bootstrap, bundle identity, URL handlers, accounts and toggle preference are
-not edited. Phoenix keeps its natural allocator re-exec and normal launcher
-data paths. Equicord uses persistent `~/.local/share/equicord` storage unless
+not edited. Phoenix keeps its normal launcher data paths. The loader sets
+`DISCORD_DESKTOP_MALLOC_REEXEC` in the first image and attaches there, so
+Phoenix runs without the allocator settings it would otherwise re-exec with.
+Waiting for that re-exec is not reliable: on 2026-12-30, Phoenix 2.0.102170
+started from Electron's toggle ran on without one, and a loader that waited
+never attached. Equicord uses persistent `~/.local/share/equicord` storage unless
 `EQUICORD_HOME` is explicitly overridden.
 
 ### Launcher round trip on the earlier code
@@ -145,6 +149,8 @@ opened as the original before. These steps have not been run on a Mac yet:
    without Equicord and with Discord's own signature.
 5. Let Discord update Phoenix while it runs, and confirm that the next
    `phoenix-<version>` is patched.
+6. Toggle Phoenix to Electron and back without quitting Discord in between, and
+   confirm that Equicord loads in Phoenix each time.
 
 Also unverified: settings navigation and text input, most individual plugins, opening links with MiddleClickTweaks on, long sessions and Intel Macs. The `krisp_macos` host-check shim passes its locator test against the 2.0.102170 Apple-silicon voice-engine library, but Krisp has not yet been confirmed to turn on in a live call on a Mac.
 

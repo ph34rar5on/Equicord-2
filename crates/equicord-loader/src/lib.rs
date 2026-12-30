@@ -814,15 +814,20 @@ static CTOR: extern "C" fn() = {
             log(CRASH_REPORTER_IDLE);
             return;
         }
-        // Phoenix re-execs itself with its malloc settings unless this is set.
-        if std::env::var_os("DISCORD_DESKTOP_MALLOC_REEXEC").is_none() {
-            log("macOS: skipping the image before Phoenix's malloc re-exec");
-            return;
-        }
         patches::relaunch::remember_preload();
         // SAFETY: this constructor runs before Phoenix's main, so no other thread reads the environment.
         unsafe { std::env::remove_var("DYLD_INSERT_LIBRARIES") };
-        log("macOS: attaching to the re-exec'd Phoenix image");
+        // Phoenix can re-exec itself with its malloc settings, which would drop everything hooked here.
+        // It does not always do so: started by Electron's toggle, it can keep running in this image.
+        // Setting its own marker rules the re-exec out, so this image is always the one to attach to.
+        const REEXEC: &str = "DISCORD_DESKTOP_MALLOC_REEXEC";
+        if std::env::var_os(REEXEC).is_some() {
+            log("macOS: attaching, Phoenix's malloc re-exec is already done or off");
+        } else {
+            // SAFETY: as above, no other thread runs yet.
+            unsafe { std::env::set_var(REEXEC, "1") };
+            log("macOS: attaching to the first Phoenix image, its malloc re-exec is now off");
+        }
         attach();
     }
     ctor
