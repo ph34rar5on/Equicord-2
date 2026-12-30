@@ -25,7 +25,6 @@ pub mod better_role_dot;
 pub mod better_search;
 pub mod better_sessions;
 pub mod better_upload_button;
-#[cfg(target_arch = "x86_64")]
 pub mod better_youtube_embeds;
 pub mod block_krisp;
 pub mod blur_nsfw;
@@ -110,6 +109,8 @@ pub mod picture_in_picture;
 pub mod plain_folder_icon;
 pub mod relaunch;
 pub mod repatch;
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod spotify_volume;
 pub mod streaming_codec_disabler;
 #[cfg(windows)]
 pub mod text_gamma;

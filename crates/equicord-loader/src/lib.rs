@@ -265,7 +265,6 @@ fn on_attach() {
         status.push(patches::no_onboarding_delay::install(host));
         status.extend(patches::never_pause_previews::install(host));
         status.push(patches::better_upload_button::install(host));
-        #[cfg(target_arch = "x86_64")]
         status.push(patches::better_youtube_embeds::install(host));
         status.push(patches::no_typing_animation::install(host));
         status.push(patches::gif_paste::install(host));

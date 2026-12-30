@@ -3,15 +3,20 @@ use std::sync::OnceLock;
 
 use super::locate::{OUTSIDE_DIRECT_AND_SLOT_CALLS, functions_referencing, x86_entry};
 use crate::api::settings_model;
+use crate::utils::arguments;
 use crate::utils::flow::{self, Value};
 use crate::utils::image::Image;
+#[cfg(target_os = "macos")]
+use crate::utils::intern::Interner;
 use crate::utils::{hook, ops::Op};
 
-type AddScript = extern "C-unwind" fn(usize, usize, *const u8, usize) -> usize;
-static PLAYER: OnceLock<(AddScript, [String; 3])> = OnceLock::new();
+static PLAYER: OnceLock<(usize, [String; 3])> = OnceLock::new();
 const FILTER: &str = include_str!("../../../../plugins/betterYoutubeEmbeds/player.js");
 
 fn locate(image: &Image) -> Result<(usize, usize, &str), String> {
+    let output = flow::output_register(arguments::abi(image).map_err(|err| err.describe("media player"))?);
+    // x86 passes the output pointer as the first argument, arm64 leaves it out of the arguments.
+    let shift = usize::from(!image.arm64);
     let mut matches = Vec::new();
     for start in functions_referencing(image, b"(function () {") {
         let Some((_, end)) = image.function_bounds(start) else {
@@ -21,10 +26,10 @@ fn locate(image: &Image) -> Result<(usize, usize, &str), String> {
         flow::walk::<()>(image, start, end, |ins, state| {
             if matches!(ins.op, Op::Call(_))
                 && let (Value::Stack(_), Value::Stack(_), Value::Address(addr), Value::Constant(len)) = (
-                    state.argument(0),
-                    state.argument(1),
-                    state.argument(2),
-                    state.argument(3),
+                    state.value(output),
+                    state.argument(shift),
+                    state.argument(1 + shift),
+                    state.argument(2 + shift),
                 )
                 && len <= 65536
                 && let Some(script) = image.read(addr, len as usize).and_then(|s| str::from_utf8(s).ok())
@@ -44,20 +49,67 @@ fn locate(image: &Image) -> Result<(usize, usize, &str), String> {
     Ok((site, x86_entry(image, target, 4)?, script))
 }
 
+fn original(target: usize, out: usize, builder: usize, data: *const u8, len: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: the verified call moves the builder into the output and borrows a static script slice.
+        let add: extern "C-unwind" fn(usize, usize, *const u8, usize) -> usize = unsafe { std::mem::transmute(target) };
+        add(out, builder, data, len)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: as on x86, with the output in x8.
+        unsafe {
+            crate::utils::arm64::call_sret(target, out as *mut u8, [builder, data as usize, len, 0, 0, 0, 0, 0]);
+        }
+        out
+    }
+}
+
+/// The player script with the Spotify volume after it. Windows adds that one through its own webview hooks.
+#[cfg(target_os = "macos")]
+fn with_spotify(script: &str) -> Option<&'static str> {
+    // The builder borrows the script for good, so each one is kept once.
+    static SCRIPTS: Interner = Interner::new("player scripts", 256, 4 << 20);
+    let volume = super::spotify_volume::configured()?;
+    SCRIPTS.get(&format!("{script}\n;{volume}")).ok()
+}
+
 extern "C-unwind" fn add_script(out: usize, builder: usize, data: *const u8, len: usize) -> usize {
-    let (original, scripts) = PLAYER.get().expect("installed media player");
+    let (target, scripts) = PLAYER.get().expect("installed media player");
+    let mut script = None;
     if settings_model::get_or("plugins.BetterYouTubeEmbeds.enabled", false) {
         let ads = settings_model::get_or("plugins.BetterYouTubeEmbeds.blockAds", true);
         let recovery = settings_model::get_or("plugins.BetterYouTubeEmbeds.fixBlockedEmbeds", true);
-        let script = match (ads, recovery) {
-            (true, true) => &scripts[0],
-            (true, false) => &scripts[1],
-            (false, true) => &scripts[2],
-            (false, false) => return original(out, builder, data, len),
+        script = match (ads, recovery) {
+            (true, true) => Some(scripts[0].as_str()),
+            (true, false) => Some(scripts[1].as_str()),
+            (false, true) => Some(scripts[2].as_str()),
+            (false, false) => None,
         };
-        return original(out, builder, script.as_ptr(), script.len());
     }
-    original(out, builder, data, len)
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: the only call this replaces passes its own static script.
+        let own = || unsafe { str::from_utf8_unchecked(std::slice::from_raw_parts(data, len)) };
+        script = with_spotify(script.unwrap_or_else(own)).or(script);
+    }
+    let (data, len) = script.map_or((data, len), |script| (script.as_ptr(), script.len()));
+    original(*target, out, builder, data, len)
+}
+
+// ASM: the output pointer arrives in x8, which Rust cannot name.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+extern "C-unwind" fn add_script_entry() {
+    core::arch::naked_asm!(
+        "mov x3, x2",
+        "mov x2, x1",
+        "mov x1, x0",
+        "mov x0, x8",
+        "b {}",
+        sym add_script,
+    );
 }
 
 pub fn install(image: &Image) -> String {
@@ -67,11 +119,13 @@ pub fn install(image: &Image) -> String {
     };
     let scripts = [(true, true), (true, false), (false, true)]
         .map(|(ads, recovery)| format!("{script}\n;{FILTER}({ads},{recovery});"));
-    match hook::replace_direct_call(image, site, target, add_script as *const () as usize, || {
-        // SAFETY: the verified call moves the builder into the output and borrows a static script slice.
-        let original = unsafe { std::mem::transmute::<usize, AddScript>(target) };
+    #[cfg(target_arch = "x86_64")]
+    let entry = add_script as *const () as usize;
+    #[cfg(target_arch = "aarch64")]
+    let entry = add_script_entry as *const () as usize;
+    match hook::replace_direct_call(image, site, target, entry, || {
         PLAYER
-            .set((original, scripts))
+            .set((target, scripts))
             .map_err(|_| "player script already installed")
     }) {
         Ok(()) => format!("BetterYouTubeEmbeds: player script at {:#x}", site - image.base),
@@ -79,6 +133,7 @@ pub fn install(image: &Image) -> String {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn player_script_forwards_the_builder_and_respects_independent_switches() {
     extern "C-unwind" fn capture(out: usize, builder: usize, data: *const u8, len: usize) -> usize {
@@ -96,7 +151,9 @@ fn player_script_forwards_the_builder_and_respects_independent_switches() {
     let _lock = settings_model::tests::LOCK
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    PLAYER.set((capture, ["abc".into(), "ab".into(), "a".into()])).unwrap();
+    PLAYER
+        .set((capture as *const () as usize, ["abc".into(), "ab".into(), "a".into()]))
+        .unwrap();
     let keys = [
         "plugins.BetterYouTubeEmbeds.enabled",
         "plugins.BetterYouTubeEmbeds.blockAds",
@@ -122,7 +179,7 @@ fn player_script_forwards_the_builder_and_respects_independent_switches() {
 
 #[test]
 fn locates_media_player_script() {
-    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF"] {
+    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
         let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
             continue;
         };
