@@ -1,95 +1,222 @@
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, sendBotMessage } from "@api/Commands";
+import { attachImage, pickFiles, saveBytes } from "@api/Files";
 import { canvas, decode, encodeGif } from "@api/Images";
 import { RestAPI } from "@api/RestAPI";
-import { migratePluginSettings } from "@api/Settings";
-import { DraftType, PermissionStore, UploadAttachmentStore, UploadManager, UserStore } from "@api/Stores";
-import { Devs, PermissionsBits } from "@utils/constants";
-import definePlugin from "@utils/types";
-
-const FRAMES = 10;
-const DEFAULT_DELAY = 20;
-const DEFAULT_RESOLUTION = 128;
-const MAX_RESOLUTION = 1024;
-
-let hands: Promise<Equicord.ImageFrame[]> | undefined;
-
-async function fetchBytes(url: string): Promise<Uint8Array> {
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`Could not load ${url} (${response.status})`);
-    return response.bytes();
-}
-
-function loadHands() {
-    hands ??= Promise.all(Array.from({ length: FRAMES }, async (_, i) =>
-        fetchBytes(`https://raw.githubusercontent.com/VenPlugs/petpet/main/frames/pet${i}.gif`)
-    )).then(async files => {
-        const frames: Equicord.ImageFrame[] = [];
-        for (const file of files) frames.push((await decode(file))[0]);
-        return frames;
-    });
-    hands.catch(() => hands = undefined);
-    return hands;
-}
-
-async function avatarUrl(id: string): Promise<string> {
-    const user = UserStore.getUser(id) ?? (await RestAPI.get(`/users/${id}`)).body;
-    return user.avatar
-        ? `https://cdn.discordapp.com/avatars/${id}/${user.avatar}.png?size=256`
-        : `https://cdn.discordapp.com/embed/avatars/${Number(BigInt(id) >> 22n) % 6}.png`;
-}
-
-async function resolveImage(args: Equicord.CommandArgument[], channelId: string): Promise<Uint8Array | undefined> {
-    const upload = UploadAttachmentStore.getUpload(channelId, "image", DraftType.SlashCommand);
-    if (upload) {
-        try {
-            if (!upload.isImage) throw new Error("Upload is not an image");
-            return await upload.item.file.bytes();
-        } finally {
-            UploadManager.clearAll(channelId, DraftType.SlashCommand);
-        }
-    }
-    const url = findOption<string>(args, "url");
-    if (url) return fetchBytes(url);
-    const user = findOption<string>(args, "user");
-    if (user) return fetchBytes(await avatarUrl(user));
-}
-
-async function renderPetPet(image: Equicord.ImageFrame, resolution: number, delay: number): Promise<Uint8Array> {
-    const frames: Equicord.ImageFrame[] = [];
-    for (const [i, hand] of (await loadHands()).entries()) {
-        const j = i < FRAMES / 2 ? i : FRAMES - i;
-        const width = 0.8 + j * 0.02;
-        const height = 0.8 - j * 0.05;
-        const frame = await canvas(resolution, resolution, [
-            {
-                image,
-                x: Math.round(((1 - width) * 0.5 + 0.1) * resolution),
-                y: Math.round((1 - height - 0.08) * resolution),
-                width: Math.round(width * resolution),
-                height: Math.round(height * resolution),
-            },
-            { image: hand, x: 0, y: 0, width: resolution, height: resolution },
-        ]);
-        frames.push({ ...frame, delay });
-    }
-    return encodeGif(frames);
-}
-
-async function sendGif(channelId: string, gif: Uint8Array) {
-    const { body } = await RestAPI.post<{ attachments: { upload_url: string; upload_filename: string; }[]; }>({
-        url: `/channels/${channelId}/attachments`,
-        body: { files: [{ id: "0", filename: "petpet.gif", file_size: gif.length }] },
-    });
-    const [upload] = body.attachments;
-    const { ok, status } = await fetch(upload.upload_url, { method: "PUT", body: gif });
-    if (!ok) throw new Error(`Could not upload the GIF (${status})`);
-    await RestAPI.post({
-        url: `/channels/${channelId}/messages`,
-        body: { attachments: [{ id: "0", filename: "petpet.gif", uploaded_filename: upload.upload_filename }] },
-    });
-}
+import { definePluginSettings, migratePluginSettings } from "@api/Settings";
+import { addChatBarButton } from "@api/ChatButtons";
+import { addKeyListener, removeKeyListener, type KeyboardEvent } from "@api/Keyboard";
+import { ChannelStore, GuildStore, DraftStore, DraftType, SelectedChannelStore, UserStore } from "@api/Stores";
+import { commandImage } from "@utils/commandImage";
+import { replaceLastInDraft, showToast } from "@utils/native";
+import { Devs } from "@utils/constants";
+import definePlugin, { OptionType } from "@utils/types";
 
 migratePluginSettings("PetPet", "petpet");
+
+const settings = definePluginSettings({
+    resolution: {
+        type: OptionType.SELECT,
+        description: "GIF size",
+        options: [
+            { label: "Small · 64 × 64", value: 64 },
+            { label: "Standard · 128 × 128", value: 128, default: true },
+            { label: "Large · 256 × 256", value: 256 },
+        ],
+    },
+    delay: {
+        type: OptionType.SELECT,
+        description: "Animation speed",
+        options: [
+            { label: "Fast · 20 ms per frame", value: 20, default: true },
+            { label: "Medium · 50 ms per frame", value: 50 },
+            { label: "Slow · 100 ms per frame", value: 100 },
+        ],
+    },
+    useServerAvatar: {
+        type: OptionType.BOOLEAN,
+        description: "Use the member’s server avatar when available. Turn off to always use their regular Discord avatar.",
+        default: true,
+    },
+});
+
+let hands: Promise<Equicord.ImageFrame[]> | undefined;
+let generation = 0;
+
+async function fetchFrame(url: string) {
+    if (!url.startsWith("https://")) throw new Error("Use an HTTPS image URL.");
+    const response = await fetch(url);
+    if (!response.ok) throw new Error("Could not load the image.");
+    const [frame] = await decode(await response.bytes());
+    if (!frame) throw new Error("No image frame found.");
+    return frame;
+}
+
+async function avatar(id: string, guildId?: string) {
+    const profile = equicord.stores.profile(id, guildId);
+    let member = guildId && (GuildStore.getGuild(guildId)?.members?.find((m: any) => (m.user?.id ?? m.user_id) === id)
+        ?? profile?.guild_member);
+    let user = UserStore.getUser(id) ?? member?.user ?? profile?.user;
+    if (!member?.avatar && (!user || (guildId && !member))) {
+        const response = await RestAPI.get({
+            url: `/users/${id}/profile`,
+            query: guildId ? { guild_id: guildId } : undefined,
+        }).catch(() => undefined);
+        user = response?.body?.user ?? user;
+        member = response?.body?.guild_member ?? member;
+    }
+    const cdn = "https://cdn.discordapp.com/";
+    if (guildId && member?.avatar) return cdn + "guilds/" + guildId + "/users/" + id + "/avatars/" + member.avatar + ".png?size=2048";
+    if (!user) throw new Error("Could not load that user.");
+    if (user.avatar) return cdn + "avatars/" + id + "/" + user.avatar + ".png?size=2048";
+    const index = Number(user.discriminator) ? Number(user.discriminator) % 5 : Number((BigInt(id) >> 22n) % 6n);
+    return cdn + "embed/avatars/" + index + ".png";
+}
+
+async function animate(source: Equicord.ImageFrame, size: number, delay: number, token: number, channelId?: string, active = () => true) {
+    // The hand sequence used by upstream PetPet. Retry failed downloads on the next invocation.
+    hands ??= (async () => {
+        const sequence = [];
+        for (let i = 0; i < 10; i++) {
+            if (generation !== token) break;
+            sequence.push(await fetchFrame("https://raw.githubusercontent.com/VenPlugs/petpet/main/frames/pet" + i + ".gif"));
+        }
+        return sequence;
+    })().catch(error => {
+        if (token === generation) hands = undefined;
+        throw error;
+    });
+    const frames = await hands;
+    if (generation !== token) return;
+    const output: Equicord.ImageFrame[] = [];
+    for (const [i, hand] of frames.entries()) {
+        if (generation !== token) return;
+        const depth = Math.min(i, frames.length - i);
+        const width = Math.round(size * (0.8 + depth * 0.02));
+        const height = Math.round(size * (0.8 - depth * 0.05));
+        const frame = await canvas(size, size, [
+            { image: source, x: Math.round(size * 0.6 - width / 2), y: Math.round(size * 0.92 - height), width, height },
+            { image: hand, x: 0, y: 0, width: size, height: size },
+        ]);
+        frame.delay = delay;
+        output.push(frame);
+    }
+    const gif = await encodeGif(output);
+    if (generation !== token || !active()) return;
+    if (channelId && attachImage) {
+        try {
+            if (await attachImage(channelId, gif)) return;
+        } catch (error) {
+            if (generation !== token) return;
+            showToast?.(String(error), "critical");
+        }
+    }
+    if (generation === token && active()) await saveBytes("petpet.gif", gif);
+}
+
+const commandPattern = /^ ?\/petpet(?:\s|$)/i;
+let removeOptions: (() => void) | undefined;
+let busy = false;
+
+function validateOptions(size: number, delay: number) {
+    if (!Number.isInteger(delay) || delay < 20 || delay > 655350) throw new Error("Delay must be 20–655350 ms.");
+    if (!Number.isInteger(size) || size < 2 || size > 1295) throw new Error("Resolution must be 2–1295 pixels.");
+}
+
+function currentDraft(channel: string) {
+    const draft = DraftStore.getDraft(channel, DraftType.ChannelMessage);
+    return commandPattern.test(draft) ? draft : undefined;
+}
+
+function choose(action: string) {
+    const channel = SelectedChannelStore.getChannelId();
+    const draft = channel && currentDraft(channel);
+    if (!channel || !draft || busy) return;
+    if (action === "image") {
+        void generate(channel, draft, true);
+        return;
+    }
+    if (action !== "user" && action !== "url") return;
+    const suffix = action === "user" ? "user: @" : "url: ";
+    const base = draft.replace(/\s+(?:user:\s*@?|url:\s*)$/i, "").trimEnd();
+    replaceLastInDraft?.(" " + base.trimStart() + " " + suffix, channel, draft, draft);
+}
+
+async function generate(channel: string, draft: string, file = false) {
+    if (busy || currentDraft(channel) !== draft) return;
+    const token = generation;
+    busy = true;
+    try {
+        const args = draft.replace(commandPattern, "").trim().replace(/(?:^|\s)(user|url|resolution|delay|no-server-pfp):\s+/gi, " $1:").trim();
+        let size: number = settings.store.resolution;
+        let delay: number = settings.store.delay;
+        let useServerAvatar = settings.store.useServerAvatar;
+        let user = "", url = "";
+        for (const value of args.split(/\s+/).filter(Boolean)) {
+            if (/^delay:/i.test(value)) delay = Number(value.slice(6));
+            else if (/^resolution:/i.test(value)) size = Number(value.slice(11));
+            else if (/^no-server-pfp:(true|false)$/i.test(value)) useServerAvatar = /false$/i.test(value);
+            else if (/^(url:)?https:\/\//i.test(value)) url = value.replace(/^url:/i, "");
+            else if (/^(user:)?(<@!?\d+>|\d+)$/i.test(value)) user = value.replace(/\D/g, "");
+            else if (value === "image:") file = true;
+            else throw new Error("Choose a user, paste an HTTPS image URL or select Image.");
+        }
+        validateOptions(size, delay);
+        if ([file, user, url].filter(Boolean).length > 1) throw new Error("Choose one image source.");
+        if (user) url = await avatar(user, useServerAvatar ? ChannelStore.getChannel(channel)?.guild_id : undefined);
+        if (token !== generation) return;
+        const source = url ? await fetchFrame(url) : await commandImage(channel);
+        const active = () => token === generation && channel === SelectedChannelStore.getChannelId() && currentDraft(channel) === draft;
+        if (!source || !active()) return;
+        await animate(source, size, delay, token, channel, active);
+        if (active()) replaceLastInDraft?.("", channel, draft, draft);
+    } catch (error) {
+        if (token === generation) showToast?.(error instanceof Error ? error.message : String(error), "critical");
+    } finally {
+        if (token === generation) busy = false;
+    }
+}
+
+function onEnter(event: KeyboardEvent) {
+    if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || !event.textInputFocused) return;
+    const channel = SelectedChannelStore.getChannelId();
+    const draft = channel && currentDraft(channel);
+    if (!channel || !draft || /(?:^|\s)@[^\s]*$/.test(draft)) return;
+    event.preventDefault();
+    if (event.repeat || busy) return;
+    const token = generation;
+    setTimeout(() => {
+        if (token !== generation || channel !== SelectedChannelStore.getChannelId() || currentDraft(channel) !== draft) return;
+        if (draft.trim().toLowerCase() === "/petpet") {
+            // A leading space dismisses Phoenix’s command list but keeps @mention suggestions.
+            replaceLastInDraft?.(" /petpet ", channel, draft, draft);
+            return;
+        }
+        void generate(channel, draft);
+    }, 0);
+}
+
+function updatePicker(channel: string | null, draft?: string) {
+    const text = channel && (draft ?? currentDraft(channel));
+    if (!text || !replaceLastInDraft || !commandPattern.test(text)) {
+        if (!removeOptions) return;
+        removeOptions();
+        removeOptions = undefined;
+        removeKeyListener("keydown", onEnter);
+        return;
+    }
+    if (removeOptions) return;
+    const choices = ["User", "URL", "Image"];
+    removeOptions = addChatBarButton("petpet-options", {
+        chat: "main",
+        // Keep active command choices reachable when Collapsible UI hides idle actions.
+        chatBarButtonWrapper: { open: true, priority: 1 },
+        node: { type: "row", gap: 3, children: choices.map((label): Equicord.UiNode => ({
+            type: "button", label, id: label.toLowerCase(), action: label.toLowerCase(), size: "small",
+        })) },
+        onAction: ({ action }) => { if (action) choose(action); },
+    });
+    addKeyListener("keydown", onEnter);
+}
 
 definePlugin({
     name: "PetPet",
@@ -97,50 +224,66 @@ definePlugin({
     tags: ["Fun", "Commands"],
     authors: [Devs.Ven, Devs.u32],
     isVencord: true,
-
+    settings,
+    start() {
+        updatePicker(SelectedChannelStore.getChannelId());
+    },
+    gateway: {
+        "equicord:draft-change"({ channelId, draft }: { channelId: string; draft: string; }) {
+            if (channelId === SelectedChannelStore.getChannelId()) updatePicker(channelId, draft);
+        },
+        "equicord:channel-select"({ channelId }: { channelId: string; }) {
+            updatePicker(channelId);
+        },
+    },
+    toolboxActions: {
+        async "PetPet from File"() {
+            const token = generation;
+            try {
+                const [file] = await pickFiles({ accept: ".png,.jpg,.jpeg,.webp,.gif" }) ?? [];
+                if (!file || token !== generation) return;
+                const [source] = await decode(file.bytes);
+                if (!source) throw new Error("No image frame found.");
+                if (token === generation) await animate(source, settings.store.resolution, settings.store.delay, token);
+            } catch (error) {
+                if (token === generation) showToast?.(String(error), "critical");
+            }
+        },
+    },
     commands: [{
         inputType: ApplicationCommandInputType.BUILT_IN,
         name: "petpet",
-        description: "Create a petpet gif. You can only specify one of the image options",
+        description: "Create a headpet GIF from an image, URL or user avatar",
         options: [
-            {
-                name: "delay",
-                description: "The delay between each frame in ms. Defaults to 20.",
-                type: ApplicationCommandOptionType.INTEGER,
-            },
-            {
-                name: "resolution",
-                description: "Resolution for the gif. Defaults to 128, up to 1024.",
-                type: ApplicationCommandOptionType.INTEGER,
-            },
-            {
-                name: "image",
-                description: "Image attachment to use",
-                type: ApplicationCommandOptionType.ATTACHMENT,
-            },
-            {
-                name: "url",
-                description: "URL to fetch image from",
-                type: ApplicationCommandOptionType.STRING,
-            },
-            {
-                name: "user",
-                description: "User whose avatar to use as image",
-                type: ApplicationCommandOptionType.USER,
-            },
+            { name: "delay", description: "Frame delay in milliseconds (minimum 20)", type: ApplicationCommandOptionType.INTEGER },
+            { name: "resolution", description: "Override the GIF size in pixels", type: ApplicationCommandOptionType.INTEGER },
+            { name: "image", description: "Image to pet", type: ApplicationCommandOptionType.ATTACHMENT },
+            { name: "url", description: "HTTPS image URL", type: ApplicationCommandOptionType.STRING },
+            { name: "user", description: "User avatar to pet", type: ApplicationCommandOptionType.USER },
+            { name: "no-server-pfp", description: "Use the regular Discord avatar instead of the server avatar", type: ApplicationCommandOptionType.BOOLEAN },
         ],
-        async execute(args, { channel }) {
-            const reply = (content: string) => void sendBotMessage(channel.id, { content });
-            if (channel.guild_id && !PermissionStore.can(PermissionsBits.ATTACH_FILES, channel)) return reply("You can't attach files in this channel.");
-            const delay = findOption<number>(args, "delay", DEFAULT_DELAY);
-            const resolution = findOption<number>(args, "resolution", DEFAULT_RESOLUTION);
-            if (delay < 10) return reply("The delay has to be at least 10 ms.");
-            if (resolution < 16 || resolution > MAX_RESOLUTION) return reply(`The resolution has to be from 16 to ${MAX_RESOLUTION}.`);
-
-            const bytes = await resolveImage(args, channel.id);
-            if (!bytes) return reply("No Image specified!");
-            const [image] = await decode(bytes);
-            await sendGif(channel.id, await renderPetPet(image, resolution, delay));
+        async execute(opts, ctx) {
+            const token = generation;
+            try {
+                const delay = Number(findOption(opts, "delay", settings.store.delay));
+                const size = Number(findOption(opts, "resolution", settings.store.resolution));
+                validateOptions(size, delay);
+                if (opts.filter(o => ["image", "url", "user"].includes(o.name)).length > 1) throw new Error("Choose one image source.");
+                const user = findOption(opts, "user", "");
+                const noServerPfp = findOption(opts, "no-server-pfp", !settings.store.useServerAvatar);
+                const url = user ? await avatar(user, noServerPfp ? undefined : ctx.channel.guild_id) : findOption(opts, "url", "");
+                if (token !== generation) return;
+                const source = url ? await fetchFrame(url) : await commandImage(ctx.channel.id);
+                if (source && token === generation) await animate(source, size, delay, token, ctx.channel.id);
+            } catch (error) {
+                if (token === generation) sendBotMessage(ctx.channel.id, { content: String(error) });
+            }
         },
     }],
+    stop() {
+        generation++;
+        busy = false;
+        updatePicker(null);
+        hands = undefined;
+    },
 });

@@ -398,7 +398,7 @@ mod hooks {
     use super::super::{
         ACTIVE, COMPACT_CLICK, COMPACT_GRID_WIDTH, Div, GRID_WIDTH, Gpui, HOVERED, Hook, Image, OPEN, READY, Routes,
         SLOT, STOCK_CLICK, StockClick, TRACE_PICKER, add_tab, extensions, gpui, in_picker, on_click, on_compact_click,
-        on_stock_click, panel_content, redraw_on_app, replace_direct_call, tab, tab_label, trace_picker,
+        on_stock_click, panel_content, redraw_on_app, replace_direct_call, selected_entry, tab, trace_picker,
     };
     use crate::plugin_api::message_decorations;
 
@@ -508,9 +508,9 @@ mod hooks {
     }
 
     fn emoji_tab(g: &Gpui) -> Div {
-        let label = tab_label().unwrap_or_default();
+        let Some(entry) = selected_entry() else { return g.div() };
         let app = PICKER.get().map_or(std::ptr::null_mut(), |context| context.app);
-        g.attach_window_click(tab(g, &label, false, app), OPEN, open_from_emoji)
+        g.attach_window_click(tab(g, &entry, false, app), OPEN, open_from_emoji)
     }
 
     /// Opens the plugin's tab over the GIF tab, since the emoji view has no panel to put it in.

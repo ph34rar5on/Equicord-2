@@ -1,3 +1,5 @@
+import { updateMessage } from "@api/MessageUpdater";
+import { MessageStore } from "@api/Stores";
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
@@ -5,7 +7,7 @@ import definePlugin, { OptionType } from "@utils/types";
 const settings = definePluginSettings({
     originalImagesInChat: {
         type: OptionType.BOOLEAN,
-        description: "Also load the original image in Chat. WARNING: Animated images will always animate and may cause lag.",
+        description: "Load original images in chat. Large animations may cause lag.",
         default: false,
     },
 });
@@ -16,17 +18,17 @@ function upgradeImageUrl(rawUrl: unknown, width?: number, height?: number): stri
     if (typeof rawUrl !== "string" || !rawUrl.startsWith("https://")) return null;
     try {
         const url = new URL(rawUrl);
-        if (!url.pathname.startsWith("/attachments/")) return null;
+        if (!["media.discordapp.net", "cdn.discordapp.com"].includes(url.hostname) || !url.pathname.startsWith("/attachments/")) return null;
+        if (url.searchParams.get("animated") !== "false") url.searchParams.set("animated", "true");
+        else if (/\.gif$/i.test(url.pathname)) url.searchParams.set("format", "webp");
         if (settings.store.originalImagesInChat) {
             url.hostname = "cdn.discordapp.com";
             url.searchParams.delete("width");
             url.searchParams.delete("height");
             url.searchParams.delete("quality");
-            url.searchParams.set("animated", "true");
             return url.toString();
         }
         if (typeof width === "number" && typeof height === "number" && width > 0 && height > 0) {
-            url.searchParams.set("animated", "true");
             const pixels = width * height;
             if (pixels <= PIXEL_LIMIT) {
                 url.searchParams.delete("width");
@@ -37,53 +39,93 @@ function upgradeImageUrl(rawUrl: unknown, width?: number, height?: number): stri
                 url.searchParams.set("width", String(Math.round(width / scale)));
                 url.searchParams.set("height", String(Math.round(height / scale)));
             }
-            return url.toString();
         }
+        return url.toString();
     } catch {
         return null;
     }
-    return null;
 }
 
-function upgradeMessage(msg: Record<string, any>): boolean {
-    if (!msg || typeof msg !== "object") return false;
-    let changed = false;
+function upgradeMedia(media: Record<string, any> | undefined) {
+    if (!media?.proxy_url || (typeof media.content_type === "string" && !media.content_type.startsWith("image/"))) return;
+    const next = upgradeImageUrl(media.proxy_url, media.width, media.height);
+    if (next && next !== media.proxy_url) return { ...media, proxy_url: next };
+}
+
+function imagePatch(msg: Record<string, any>) {
+    if (!msg || typeof msg !== "object") return;
+    const patch: Record<string, any> = {};
     if (Array.isArray(msg.attachments)) {
-        for (const att of msg.attachments) {
+        for (const [index, att] of msg.attachments.entries()) {
             if (!att) continue;
             const isImage =
                 (typeof att.content_type === "string" && att.content_type.startsWith("image/")) ||
                 (typeof att.content_type !== "string" && /\.(png|jpe?g|gif|webp|avif)(?:$|\?)/i.test(att.filename ?? att.url ?? ""));
             if (!isImage) continue;
-            const next = upgradeImageUrl(att.proxy_url, att.width, att.height);
-            if (next && next !== att.proxy_url) {
-                att.proxy_url = next;
-                changed = true;
+            const next = upgradeMedia(att);
+            if (next) {
+                patch.attachments ??= [...msg.attachments];
+                patch.attachments[index] = next;
             }
         }
     }
     if (Array.isArray(msg.embeds)) {
-        for (const embed of msg.embeds) {
+        for (const [index, embed] of msg.embeds.entries()) {
             for (const key of ["image", "thumbnail"]) {
-                const media = embed?.[key];
-                if (!media?.proxy_url) continue;
-                const next = upgradeImageUrl(media.proxy_url, media.width, media.height);
-                if (next && next !== media.proxy_url) {
-                    media.proxy_url = next;
-                    changed = true;
-                }
+                const next = upgradeMedia(embed?.[key]);
+                if (!next) continue;
+                patch.embeds ??= [...msg.embeds];
+                patch.embeds[index] = { ...patch.embeds[index], [key]: next };
+            }
+            if (!Array.isArray(embed?.images)) continue;
+            let images;
+            for (const [i, media] of embed.images.entries()) {
+                const next = upgradeMedia(media);
+                if (!next) continue;
+                images ??= [...embed.images];
+                images[i] = next;
+            }
+            if (images) {
+                patch.embeds ??= [...msg.embeds];
+                patch.embeds[index] = { ...patch.embeds[index], images };
             }
         }
     }
-    if (msg.referenced_message && typeof msg.referenced_message === "object") {
-        if (upgradeMessage(msg.referenced_message)) changed = true;
+    if (typeof msg.media?.content_type === "string") {
+        const media = upgradeMedia(msg.media);
+        if (media) patch.media = media;
     }
-    if (Array.isArray(msg.message_snapshots)) {
-        for (const snap of msg.message_snapshots) {
-            if (snap?.message && upgradeMessage(snap.message)) changed = true;
+    for (const key of ["components", "items"]) {
+        if (!Array.isArray(msg[key])) continue;
+        for (const [index, child] of msg[key].entries()) {
+            const changes = imagePatch(child);
+            if (!changes) continue;
+            patch[key] ??= [...msg[key]];
+            patch[key][index] = { ...child, ...changes };
         }
     }
-    return changed;
+    if (msg.accessory?.media) {
+        const changes = imagePatch(msg.accessory);
+        if (changes) patch.accessory = { ...msg.accessory, ...changes };
+    }
+    if (msg.referenced_message && typeof msg.referenced_message === "object") {
+        const changes = imagePatch(msg.referenced_message);
+        if (changes) patch.referenced_message = { ...msg.referenced_message, ...changes };
+    }
+    if (Array.isArray(msg.message_snapshots)) {
+        for (const [index, snap] of msg.message_snapshots.entries()) {
+            const changes = imagePatch(snap?.message);
+            if (!changes) continue;
+            patch.message_snapshots ??= [...msg.message_snapshots];
+            patch.message_snapshots[index] = { ...snap, message: { ...snap.message, ...changes } };
+        }
+    }
+    if (Object.keys(patch).length) return patch;
+}
+
+function upgradeMessage(message: Record<string, any>) {
+    const patch = imagePatch(message);
+    if (patch) return { ...message, ...patch };
 }
 
 definePlugin({
@@ -94,12 +136,22 @@ definePlugin({
     tags: ["Media", "Appearance"],
     settings,
 
+    gateway: {
+        "equicord:messages-loaded"({ channelId }: { channelId: string; }) {
+            for (const message of MessageStore.getMessages(channelId)) {
+                const patch = imagePatch(message);
+                if (patch) updateMessage(channelId, message.id, patch);
+            }
+        },
+    },
     gatewayBefore: {
-        MESSAGE_CREATE(data: Record<string, any>) {
-            if (upgradeMessage(data)) return data;
-        },
-        MESSAGE_UPDATE(data: Record<string, any>) {
-            if (upgradeMessage(data)) return data;
-        },
+        MESSAGE_CREATE: upgradeMessage,
+        MESSAGE_UPDATE: upgradeMessage,
+    },
+
+    renderMessageAccessory({ message, channelId, messageId }) {
+        const patch = imagePatch(message);
+        if (patch) updateMessage(channelId, messageId, patch);
+        return null;
     },
 });

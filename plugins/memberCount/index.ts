@@ -1,6 +1,6 @@
 import { addMemberListItem, updateMemberListItem } from "@api/MemberList";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, PermissionStore, SelectedChannelStore, VoiceStateStore } from "@api/Stores";
+import { ChannelStore, GuildStore, PermissionStore, PresenceStore, SelectedChannelStore, VoiceStateStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -29,12 +29,14 @@ const ICON = "icons/Friends.svg";
 const VOICE_ICON = "icons/VoiceNormal.svg";
 const counts = new Map<string, { online?: number; total?: number }>();
 const guildSlotCleanups = new Map<string, () => void>();
-const cleanups: (() => void)[] = [];
+const channelCounts = new Map<string, Map<string, number>>();
+const threads = new Map<string, { guildId: string; members: Map<string, boolean> }>();
 let hasMemberListSlot = false;
 let activeGuildId: string | undefined;
+let activeChannelId: string | undefined;
 
 function resolveActiveGuildId(): string | undefined {
-    const chId = SelectedChannelStore.getChannelId();
+    const chId = activeChannelId ?? SelectedChannelStore.getChannelId();
     if (chId) {
         const gid = ChannelStore.getChannel(chId)?.guild_id;
         if (typeof gid === "string" && gid) {
@@ -60,7 +62,12 @@ function getCounts(guildId: string) {
     const guild = GuildStore.getGuild(guildId);
     const live = counts.get(guildId);
     const total: number | undefined = live?.total ?? guild?.member_count ?? undefined;
-    const online = live?.online ?? (typeof guild?.approximate_presence_count === "number" ? guild.approximate_presence_count : undefined);
+    const channelId = activeChannelId ?? SelectedChannelStore.getChannelId();
+    const thread = channelId ? threads.get(channelId) : undefined;
+    const scoped = thread?.guildId === guildId && thread.members.size
+        ? [...thread.members.values()].filter(Boolean).length
+        : channelId ? channelCounts.get(guildId)?.get(channelId) : undefined;
+    const online = scoped ?? live?.online ?? (typeof guild?.approximate_presence_count === "number" ? guild.approximate_presence_count : undefined);
     const voice = settings.store.voiceActivity
         ? ChannelStore.getChannels(guildId)
             .filter(channel => (channel.type === 2 || channel.type === 13) && PermissionStore.can(PermissionsBits.VIEW_CHANNEL, channel))
@@ -69,29 +76,63 @@ function getCounts(guildId: string) {
     return { total, online, voice };
 }
 
-function describe(guildId: string, includeVoice = settings.store.voiceActivity): string {
-    const { online, total, voice } = getCounts(guildId);
-    const voiceText = includeVoice && voice > 0 ? ` · ${formatCount(voice)} in voice` : "";
-    return `${formatCount(online)} online · ${formatCount(total)} members${voiceText}`;
+function addThreadMembers(members: Map<string, boolean>, added: Record<string, any>[]) {
+    for (const entry of added) {
+        const id = entry?.user_id ?? entry?.member?.user?.id;
+        if (!id) continue;
+        const presence = entry.presence === undefined ? PresenceStore.getPresence(id) : entry.presence;
+        members.set(id, ["online", "idle", "dnd"].includes(presence?.status));
+    }
 }
 
 function buildGuildMemberListMeta(guildId: string): Omit<Equicord.UiSlotMeta, "onClick"> {
     const { online, total, voice } = getCounts(guildId);
+    const onlineText = formatCount(online);
+    const totalText = formatCount(total);
+    const voiceText = formatCount(voice);
     const children: Equicord.UiNode[] = [
-        { type: "notice", icon: ICON, text: `${formatCount(online)} online` },
-        { type: "text", text: `${formatCount(total)} total`, color: "muted" },
+        {
+            type: "row",
+            gap: 8,
+            tooltip: `${onlineText} online in this channel`,
+            children: [
+                { type: "dot", size: 12, color: "positive" },
+                { type: "text", text: onlineText, color: "positive" },
+            ],
+        },
+        {
+            type: "row",
+            gap: 8,
+            tooltip: `${totalText} total server members`,
+            children: [
+                { type: "row", width: 12, height: 12, radius: 6, border: true, borderColor: "muted", children: [] },
+                { type: "text", text: totalText, color: "muted" },
+            ],
+        },
     ];
-    if (settings.store.voiceActivity && voice > 0) {
-        children.push({ type: "notice", icon: VOICE_ICON, text: formatCount(voice) });
+    if (voice > 0) {
+        children.push({
+            type: "row",
+            gap: 8,
+            tooltip: `${voiceText} members in voice`,
+            children: [
+                { type: "icon", icon: VOICE_ICON, size: 15, color: "muted" },
+                { type: "text", text: voiceText, color: "muted" },
+            ],
+        });
     }
     return {
         icon: ICON,
         label: "Member Count",
-        tooltip: describe(guildId),
+        tooltip: `${onlineText} online · ${totalText} members${voice > 0 ? ` · ${voiceText} in voice` : ""}`,
         guildId,
         node: {
             type: "row",
-            gap: 4,
+            gap: 14,
+            paddingX: 16,
+            paddingY: 8,
+            flexShrink: 0,
+            justify: "center",
             wrap: true,
             children,
         },
@@ -100,6 +141,10 @@ function buildGuildMemberListMeta(guildId: string): Omit<Equicord.UiSlotMeta, "o
 
 function syncGuildSlot(guildId: string): void {
     if (!hasMemberListSlot || !guildId) return;
+    if (counts.get(guildId)?.total == null && GuildStore.getGuild(guildId)?.member_count == null) {
+        removeGuildSlot(guildId);
+        return;
+    }
     const slotId = `member-count-${guildId}`;
     const meta = buildGuildMemberListMeta(guildId);
     if (guildSlotCleanups.has(guildId)) {
@@ -115,12 +160,8 @@ function syncGuildSlot(guildId: string): void {
 }
 
 function removeGuildSlot(guildId: string): void {
-    const slotId = `member-count-${guildId}`;
-    if (guildSlotCleanups.has(guildId)) {
-        updateMemberListItem(slotId, { label: "Member Count", tooltip: "" }, guildId);
-        guildSlotCleanups.get(guildId)?.();
-        guildSlotCleanups.delete(guildId);
-    }
+    guildSlotCleanups.get(guildId)?.();
+    guildSlotCleanups.delete(guildId);
 }
 
 function clearGuildSlots(): void {
@@ -140,6 +181,16 @@ function refreshLabel(targetGuildId?: string): void {
     for (const gid of guildSlotCleanups.keys()) {
         if (gid !== current) syncGuildSlot(gid);
     }
+}
+
+function updateGuild(data: Record<string, any>) {
+    const guildId = data?.id;
+    if (!guildId) return;
+    const current = counts.get(guildId);
+    const total = typeof data.member_count === "number" ? data.member_count : current?.total;
+    const online = typeof data.approximate_presence_count === "number" ? data.approximate_presence_count : current?.online;
+    if (total !== undefined || online !== undefined) counts.set(guildId, { online, total });
+    refreshLabel(guildId);
 }
 
 definePlugin({
@@ -169,15 +220,27 @@ definePlugin({
 
     stop() {
         clearGuildSlots();
-        while (cleanups.length) cleanups.pop()?.();
+        channelCounts.clear();
+        threads.clear();
+        activeChannelId = undefined;
         hasMemberListSlot = false;
         activeGuildId = undefined;
         counts.clear();
     },
 
     gateway: {
+        "equicord:channel-select"({ channelId, guildId }) {
+            const previous = activeGuildId;
+            activeChannelId = channelId;
+            activeGuildId = guildId ?? ChannelStore.getChannel(channelId)?.guild_id;
+            if (previous && previous !== activeGuildId) refreshLabel(previous);
+            if (activeGuildId) refreshLabel(activeGuildId);
+        },
         READY(data: { guilds?: Record<string, any>[] }) {
             counts.clear();
+            channelCounts.clear();
+            threads.clear();
+            activeChannelId = undefined;
             activeGuildId = undefined;
             clearGuildSlots();
             if (Array.isArray(data?.guilds)) {
@@ -195,31 +258,60 @@ definePlugin({
             const current = resolveActiveGuildId();
             if (current) syncGuildSlot(current);
         },
-        GUILD_CREATE(data) {
-            const guildId = data?.id;
+        GUILD_CREATE: updateGuild,
+        GUILD_UPDATE: updateGuild,
+        GUILD_MEMBER_LIST_UPDATE(data) {
+            const guildId = data?.guild_id ?? data?.guildId;
             if (!guildId) return;
+            const groups: { id: string; count: number }[] = Array.isArray(data.groups) ? data.groups : [];
             const current = counts.get(guildId);
-            const total = typeof data.member_count === "number" ? data.member_count : current?.total;
-            const online = typeof data.approximate_presence_count === "number" ? data.approximate_presence_count : current?.online;
-            if (total !== undefined || online !== undefined) {
+            const grouped = groups.length && groups.every(group => group?.id !== "unknown" && Number.isFinite(group?.count))
+                ? groups.reduce((sum, group) => sum + (group.id === "offline" ? 0 : group.count), 0)
+                : undefined;
+            const channelId = data.channel_id ?? data.channelId;
+            if (channelId) {
+                const list = channelCounts.get(guildId) ?? new Map<string, number>();
+                const online = grouped ?? data.online_count;
+                if (Number.isFinite(online)) list.set(channelId, online);
+                else if (groups.length) list.delete(channelId);
+                channelCounts.set(guildId, list);
+            } else {
+                const online = typeof data.online_count === "number" ? data.online_count : grouped ?? current?.online;
+                const total = typeof data.member_count === "number" ? data.member_count : current?.total;
                 counts.set(guildId, { online, total });
             }
             refreshLabel(guildId);
         },
-        GUILD_MEMBER_LIST_UPDATE(data) {
-            const guildId = data?.guild_id;
-            if (!guildId) return;
-            const groups: { id: string; count: number }[] = Array.isArray(data.groups) ? data.groups : [];
-            const current = counts.get(guildId);
-            const online = typeof data.online_count === "number"
-                ? data.online_count
-                : groups.length && groups[0].id !== "unknown" && groups.every(group => typeof group.count === "number")
-                    ? groups.reduce((sum, group) => sum + (group.id === "offline" ? 0 : group.count), 0)
-                    : current?.online;
-            const total = typeof data.member_count === "number" ? data.member_count : current?.total;
-            counts.set(guildId, { online, total });
-            activeGuildId = guildId;
-            refreshLabel(guildId);
+        THREAD_MEMBER_LIST_UPDATE({ guild_id, thread_id, members }) {
+            if (!guild_id || !thread_id || !Array.isArray(members)) return;
+            const list = new Map<string, boolean>();
+            addThreadMembers(list, members);
+            threads.delete(thread_id);
+            if (threads.size >= 64) threads.delete(threads.keys().next().value!);
+            threads.set(thread_id, { guildId: guild_id, members: list });
+            refreshLabel(guild_id);
+        },
+        THREAD_MEMBERS_UPDATE({ id, added_members, removed_member_ids }) {
+            const thread = threads.get(id);
+            if (!thread) return;
+            if (Array.isArray(added_members)) addThreadMembers(thread.members, added_members);
+            if (Array.isArray(removed_member_ids)) {
+                for (const userId of removed_member_ids) thread.members.delete(userId);
+            }
+            refreshLabel(thread.guildId);
+        },
+        PRESENCE_UPDATE({ user, status }) {
+            if (!user?.id || !status || !threads.size) return;
+            const online = ["online", "idle", "dnd"].includes(status);
+            const current = activeChannelId ?? SelectedChannelStore.getChannelId();
+            for (const [id, thread] of threads) {
+                if (!thread.members.has(user.id) || thread.members.get(user.id) === online) continue;
+                thread.members.set(user.id, online);
+                if (id === current) refreshLabel(thread.guildId);
+            }
+        },
+        THREAD_DELETE({ id, guild_id }) {
+            if (threads.delete(id)) refreshLabel(guild_id);
         },
         ONLINE_GUILD_MEMBER_COUNT_UPDATE(data) {
             const guildId = data?.guild_id ?? data?.guildId;
@@ -227,9 +319,6 @@ definePlugin({
             const current = counts.get(guildId);
             counts.set(guildId, { online: data.count, total: current?.total });
             refreshLabel(guildId);
-        },
-        GUILD_UPDATE(data) {
-            if (typeof data?.id === "string") refreshLabel(data.id);
         },
         GUILD_MEMBER_ADD(data) {
             const guildId = data?.guild_id;
@@ -243,11 +332,14 @@ definePlugin({
         GUILD_MEMBER_REMOVE(data) {
             const guildId = data?.guild_id;
             if (!guildId) return;
+            for (const thread of threads.values()) {
+                if (thread.guildId === guildId) thread.members.delete(data.user?.id);
+            }
             const current = counts.get(guildId);
             if (typeof current?.total === "number") {
                 counts.set(guildId, { online: current.online, total: Math.max(0, current.total - 1) });
-                refreshLabel(guildId);
             }
+            refreshLabel(guildId);
         },
         VOICE_STATE_UPDATE(data) {
             if (typeof data?.guild_id === "string" && settings.store.voiceActivity) {
@@ -258,6 +350,10 @@ definePlugin({
             const guildId = typeof data?.id === "string" ? data.id : "";
             if (!guildId) return;
             counts.delete(guildId);
+            channelCounts.delete(guildId);
+            for (const [id, thread] of threads) {
+                if (thread.guildId === guildId) threads.delete(id);
+            }
             removeGuildSlot(guildId);
             if (guildId === activeGuildId) {
                 activeGuildId = undefined;

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use iced_x86::{Mnemonic, OpKind};
 
@@ -14,16 +14,29 @@ use crate::utils::image::{Image, Slots};
 use crate::utils::ops::{self, Flags, Insn, Mem, Op, Operand, Reg, Target};
 
 static NO_MOSAIC_TRAMP: AtomicUsize = AtomicUsize::new(0);
-static NO_MOSAIC_ALLOC: AtomicUsize = AtomicUsize::new(0);
+static ENABLED: AtomicBool = AtomicBool::new(false);
 static NO_MOSAIC_DEALLOC: AtomicUsize = AtomicUsize::new(0);
 
 const ALIGN: usize = 8;
+const SETTING: &str = "plugins.NoMosaic.enabled";
 
 #[derive(Debug, Clone, Copy)]
 pub struct NoMosaicTargets {
     pub layout_mosaic: usize,
     pub host_alloc: usize,
     pub host_dealloc: usize,
+}
+
+impl NoMosaicTargets {
+    fn verify_allocator(&self, allocator: usize) -> Result<(), &'static str> {
+        if allocator == 0 {
+            return Err("Phoenix allocator unavailable");
+        }
+        if self.host_alloc != allocator || self.host_dealloc == allocator {
+            return Err("mosaic and gateway allocator checks disagree");
+        }
+        Ok(())
+    }
 }
 
 #[repr(C)]
@@ -40,7 +53,6 @@ struct MosaicCol {
     idx_ptr: *mut usize,
     idx_len: usize,
     width: f32,
-    _pad: u32,
 }
 
 #[repr(C)]
@@ -51,7 +63,6 @@ struct MosaicRow {
     cols_len: usize,
     height: f32,
     flag: u8,
-    _pad: [u8; 3],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -189,6 +200,13 @@ pub fn locate_no_mosaic(image: &Image) -> Result<NoMosaicTargets, String> {
     })
 }
 
+fn attachment_width(ratio: f32, available: f32) -> f32 {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return available;
+    }
+    (ratio * 350.0).max(160.0).min(available)
+}
+
 fn single_rows(
     out: *mut RawVec<MosaicRow>,
     ratios: *const f32,
@@ -196,11 +214,13 @@ fn single_rows(
     max_width: f32,
     layout: impl Fn(*mut RawVec<MosaicRow>, *const f32, usize, f32),
 ) -> bool {
-    let alloc_addr = NO_MOSAIC_ALLOC.load(Ordering::Relaxed);
+    let alloc_addr = super::gateway::allocator();
     let dealloc_addr = NO_MOSAIC_DEALLOC.load(Ordering::Relaxed);
-    if !settings_model::get_or("plugins.NoMosaic.enabled", false)
+    if !ENABLED.load(Ordering::Acquire)
         || ratios.is_null()
         || out.is_null()
+        || !max_width.is_finite()
+        || max_width <= 0.0
         || len <= 1
         || len > 128
         || alloc_addr == 0
@@ -227,15 +247,9 @@ fn single_rows(
             ptr: core::ptr::null_mut(),
             len: 0,
         };
-        // Bound each single-item row's width by its aspect ratio * 350px (matching Discord's
-        // non-mosaic thumbnail sizing) so portrait/square/landscape images keep distinct widths.
         // SAFETY: `ratios` holds `len` floats.
         let ratio = unsafe { *ratios.add(i) };
-        let item_max_width = if ratio.is_finite() && ratio > 0.05 {
-            (ratio * 350.0).min(max_width).max(160.0)
-        } else {
-            max_width
-        };
+        let item_max_width = attachment_width(ratio, max_width);
         // SAFETY: as above, one ratio from index `i`.
         layout(&mut tmp, unsafe { ratios.add(i) }, 1, item_max_width);
         if tmp.len == 1 && !tmp.ptr.is_null() {
@@ -341,15 +355,33 @@ pub fn install(image: &Image) -> String {
     let detour = no_mosaic_detour as *const () as usize;
     match locate_no_mosaic(image) {
         Ok(targets) => {
-            NO_MOSAIC_ALLOC.store(targets.host_alloc, Ordering::Relaxed);
+            if let Err(reason) = targets.verify_allocator(super::gateway::allocator()) {
+                return format!("NoMosaic: {reason}");
+            }
             NO_MOSAIC_DEALLOC.store(targets.host_dealloc, Ordering::Relaxed);
             // SAFETY: `layout_mosaic` was matched by its anchors and the detour keeps its signature.
             match unsafe { Hook::install(targets.layout_mosaic, detour, &NO_MOSAIC_TRAMP) } {
                 Ok(h) => {
                     std::mem::forget(h);
+                    settings_model::on_change(|key| {
+                        if key == SETTING {
+                            let enabled = settings_model::get_or(SETTING, false);
+                            crate::log(if enabled {
+                                "NoMosaic: enabled"
+                            } else {
+                                "NoMosaic: disabled"
+                            });
+                            ENABLED.store(enabled, Ordering::Release);
+                        }
+                    });
+                    let enabled = settings_model::get_or(SETTING, false);
+                    ENABLED.store(enabled, Ordering::Release);
                     format!(
-                        "NoMosaic: hooked layout_mosaic at {:#x}",
-                        targets.layout_mosaic - image.base
+                        "NoMosaic: hooked layout_mosaic at {:#x}, alloc {:#x}, dealloc {:#x}, enabled {enabled}, build {:.8}",
+                        targets.layout_mosaic - image.base,
+                        targets.host_alloc - image.base,
+                        targets.host_dealloc - image.base,
+                        env!("EQUICORD_GIT_HASH")
                     )
                 }
                 Err(e) => format!("NoMosaic: hook failed: {e}"),
@@ -364,6 +396,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn attachments_fit_the_chat_column_even_below_the_thumbnail_minimum() {
+        for ratio in [0.02, 0.5, 1.0, 2.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(attachment_width(ratio, 120.0), 120.0);
+        }
+        assert_eq!(attachment_width(0.02, 600.0), 160.0);
+        assert_eq!(attachment_width(0.5, 600.0), 175.0);
+        assert_eq!(attachment_width(1.0, 600.0), 350.0);
+        assert_eq!(attachment_width(2.0, 600.0), 600.0);
+    }
+
+    #[test]
+    fn refuses_an_unverified_mosaic_allocator() {
+        let targets = NoMosaicTargets {
+            layout_mosaic: 1,
+            host_alloc: 2,
+            host_dealloc: 3,
+        };
+        assert!(targets.verify_allocator(0).is_err());
+        assert!(targets.verify_allocator(4).is_err());
+        assert!(targets.verify_allocator(2).is_ok());
+        assert!(
+            NoMosaicTargets {
+                host_dealloc: 2,
+                ..targets
+            }
+            .verify_allocator(2)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mosaic_rows_and_columns_match_phoenix() {
+        use std::mem::{offset_of, size_of};
+
+        assert_eq!(size_of::<super::MosaicRow>(), 32);
+        assert_eq!(offset_of!(super::MosaicRow, flag), 28);
+        assert_eq!(size_of::<super::MosaicCol>(), 32);
+        assert_eq!(offset_of!(super::MosaicCol, width), 24);
+    }
+
+    #[test]
     fn locates_the_sites() {
         use crate::utils::pins::{Address, Pins};
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
@@ -371,11 +444,11 @@ mod tests {
                 continue;
             };
             let at = |address: usize| Address(address - image.base);
-            let found = locate_no_mosaic(&image).ok();
+            let found = locate_no_mosaic(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
             let mut pins = Pins::open(&image, "no_mosaic");
-            pins.pin("layout_mosaic", found.map(|t| at(t.layout_mosaic)));
-            pins.pin("host_alloc", found.map(|t| at(t.host_alloc)));
-            pins.pin("host_dealloc", found.map(|t| at(t.host_dealloc)));
+            pins.pin("layout_mosaic", Some(at(found.layout_mosaic)));
+            pins.pin("host_alloc", Some(at(found.host_alloc)));
+            pins.pin("host_dealloc", Some(at(found.host_dealloc)));
         }
     }
 }

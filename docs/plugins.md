@@ -72,8 +72,10 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Check a user's permissions in a guild or channel | `PermissionStore.can` and `PermissionStore.computePermissions` from `@api/Stores`, with `PermissionsBits` from `@utils/constants` | `plugins/betterRoleContext` |
 | Check whether Phoenix's window is in the foreground | `WindowStore.isFocused` | `plugins/moyai` |
 | Read or watch the chat input's text by channel | `DraftStore.getDraft` and `DraftStore.getDrafts` from `@api/Stores`, the `equicord:draft-change` event | `plugins/draftNavigator` |
+| Count selected characters | `equicord:draft-change` includes `selected`. Selection changes without edits emit `equicord:draft-selection` with `channelId`, `selected` and `length` in UTF-16 units. | `plugins/characterCounter` |
 | Insert text at the cursor of the chat input, or replace the whole draft | `insertTextIntoChatInputBox` from `@utils/discord`, `equicord.composer.setDraft` | `plugins/quickMention` |
 | Read, watch or set streamer mode | `StreamerModeStore.enabled`, the `equicord:streamer-mode` event, `setStreamerMode` from `@utils/native` | `plugins/streamerModeOnStream` |
+| Draw users' banners behind their member list rows | `setMemberBanners` from `@utils/native` | `plugins/bannersEverywhere` |
 | Round relative times like "3 days ago" down instead of to the nearest unit | `setRelativeTimeFloor` from `@utils/native` | `plugins/dontRoundMyTimestamps` |
 | Show your own activity next to Phoenix's games, music and custom status | `setLocalActivity` from `@utils/native` | `plugins/richPresence` |
 | Get a user Phoenix has cached | `getCachedUser` from `@api/Users` | `plugins/relationshipNotifier` |
@@ -94,9 +96,10 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Read a slash command's reply target | `ctx.messageReference` in `execute(args, ctx)` | `plugins/spotifyShareCommands` keeps the target by returning content |
 | Add slash commands, with replies only you see | `commands` in the manifest, or `registerCommand` from `@api/Commands` | `plugins/betterCommands` |
 | Add buttons to the chat input bar | `addChatBarButton` from `@api/ChatButtons` | `plugins/silentMessageToggle` |
+| Add buttons to the box a message is edited in, or know when an edit starts | `addChatBarButton` with `chat: "edit"`, the `equicord:message-edit` event | `plugins/addAttachments` |
 | Wrap the native and plugin chat buttons | Pass `chatBarButtonWrapper: { open, priority?, hideWhenDisabled? }` to `addChatBarButton` or `updateChatBarButton`. Higher priorities wrap lower ones. The default is zero. Wrappers require a nonempty native action list. `hideWhenDisabled` hides the wrapper when Send is disabled, only its optional divider accompanies it and no plugin button is enabled. Unknown native actions keep the wrapper visible. | `plugins/hideChatButtons` |
 | Add buttons to the expression picker or the GIF picker | `addExpressionPickerButton` from `@api/ExpressionPicker`, `addGifPickerButton` from `@api/GifPicker` | `plugins/favoriteAnything`, `plugins/gifProviderSwitcher` |
-| Add buttons to the bar over a hovered message | `messagePopoverButton` in the manifest, or `addMessagePopoverButton` from `@api/MessagePopover` | `plugins/baseDecoder` |
+| Add buttons to the bar over a hovered message | `messagePopoverButton` in the manifest, or `addMessagePopoverButton` from `@api/MessagePopover`. To load missing history and render again, set `requiresMessage: true` or pass `true` as the fourth argument. | `plugins/downloadAllAttachments` |
 | Add decorations or accessories to messages | `renderMessageDecoration` in the manifest or `addMessageDecoration` from `@api/MessageDecorations` (`refreshMessageDecorations(userId)` asks again when something else changed the answer), `renderMessageAccessory` in the manifest or `addMessageAccessory` / `addMessageAccessoryButton` from `@api/MessageAccessories`. An async factory can call `show(node)` before its first await. Its result replaces that node. Buttons accept a bundled PNG asset path in `image` and use `label` as the fallback. | `plugins/pinIcon`, `plugins/songLink`, `plugins/betterYoutubeEmbeds` |
 | Draw over the main window on Windows, Linux and macOS (x64 and arm64) | `viewport()` and `draw(items)` from `@api/Overlay` | `plugins/snowfall`, `plugins/cursorBuddy` |
 | Add buttons to the title bar, or to the channel header's toolbar with `location: "channeltoolbar"` | `addHeaderBarButton` from `@api/HeaderBar` | `plugins/equiTweaks` |
@@ -125,7 +128,7 @@ Import the API like Equicord does. The `@api/*` and `@utils/*` modules are in `p
 | Talk to a desktop app on localhost | `connectWs` and `sendUdp` from `@api/LocalSocket` | `plugins/musicControls` |
 | Show a built-in settings tab | `settingsTab` with `render()` and optional `onAction(action, value)`. On Windows, `equicord.openSettingsTab()` opens the tab content in a modal from the toolbox. Call `equicord.refreshSettingsTab()` after async updates. Only IconViewer, ThemeLibrary and the native StartupTimings page have sidebar slots. | `plugins/iconViewer`, `plugins/themeLibrary` |
 | Ask to join a server by invite code | `openInviteModal` from `@utils/discord` | `plugins/globalBadges` |
-| Add quick actions to Equicord Toolbox | `toolboxActions` in the manifest, or a function returning them to change labels each time the toolbox opens | `plugins/globalBadges`, `plugins/idleAutoRestart` |
+| Add quick actions to Equicord Toolbox | `toolboxActions` in the manifest or a function returning actions, checkboxes or radio submenus with stable choice IDs | `plugins/globalBadges`, `plugins/customRPC` |
 | Call into Rust | `@utils/native` | `plugins/silentTyping` |
 | Patch Phoenix's code | `patches` in the manifest | `plugins/noAccountGate` |
 
@@ -144,6 +147,7 @@ There are no Flux stores to read, so the loader keeps its own copy of the client
 - It only knows the members the gateway sent or Phoenix cached, not every member of a guild, and the last 50 messages per channel it saw, not the history Phoenix loads.
 - `PermissionStore.can` and `PermissionStore.computePermissions` apply Discord's rules from that copy: roles, the channel's overwrites (a thread uses its parent's), administrator and owner.
 - `getCachedUser` asks Phoenix's own user cache first on Windows, then this copy.
+- `PresenceStore.getPresenceByActivity(activityId)` returns a presence only when exactly one cached user has that activity ID. It returns `undefined` for missing or ambiguous IDs.
 
 `dispatchGatewayEvent(event, data)` makes Phoenix take in an event as if the gateway had sent it, only in this client, like a bot message only you see or a local edit. Phoenix takes it in on its gateway thread with the next frame or within half a second, whichever comes first. Nothing is sent to Discord for it. Plugins and the state copy see it like any other event. Only message, reaction, typing, presence, channel update and thread update events are taken. A channel or thread update replaces what Phoenix has, so pass the whole payload the gateway sent.
 
@@ -174,6 +178,8 @@ Call `migrateSettingFromStorage(key, storageKey, accepts)` from `@api/Settings` 
 
 ## Modals
 
+An `avatar` with an HTTPS `src` accepts an optional HTTPS `decorationSrc`. The decoration is centered over the avatar at 120% of its size.
+
 `openModal({ title, size, body, footer, onAction, onClose })` from `@utils/modal` shows Phoenix's modal and returns a handle with `update(next)` and `close()`. `body` is a tree of parts like a `COMPONENT` setting returns, `footer` is a list of buttons, and clicks and input in either go to `onAction(action, value)`. `size` is `sm`, `md`, `lg` or `xl`.
 
 `{ type: "user_mention", userId, name }` shows a custom GPUI @mention that opens the full profile. Pass the ID as a string. The name defaults to the ID. If profile opening is unavailable, the name appears as plain text.
@@ -198,13 +204,47 @@ The API is Equicord's: `userProfileBadges: [badge]` in the manifest, or `addProf
 
 ## Profile sections
 
-The API is Equicord's: `renderProfileSection: { render, priority }` in the manifest, or `addProfileSection(id, render, priority)` and `removeProfileSection(id)` from `@api/ProfileSections`. `render({ userId, isSideBar })` returns a UiNode, text or an array of them, or a promise of one, and its answer shows from the next frame on. Sections go under Member Since in the profile popout and the DM sidebar, higher priorities first, and not in the full profile. `isSideBar` is true in the DM sidebar. A render that throws is logged and skipped. `addProfileSection(id, meta, target)` with an object instead of a function adds a button to the profile like the other UI slots.
+Use `renderProfileSection: { render, priority }` in the manifest, or `addProfileSection(id, render, priority)` and `removeProfileSection(id)` from `@api/ProfileSections`. `render({ userId, isSideBar, isModal })` returns a UiNode, text or an array of them, or a promise of one, and its answer shows from the next frame on. Sections go under Member Since in the profile popout and the DM sidebar, higher priorities first. Set `includeModal: true` to include the full profile. `isSideBar` is true in the DM sidebar. A render that throws is logged and skipped. `addProfileSection(id, meta, target)` with an object instead of a function adds a button to the profile like the other UI slots.
+
+### Full profile tabs
+
+On Windows and Linux x86-64, the full profile shows plugin tabs in priority order, highest first. Return `null` to hide the tab for that user. Opening a profile starts on native content and discards any pending tab results from the previous visit. In the GPUI layout, click a native tab to return. In the Leyline layout, plugin tabs appear in a separate row and the Profile button returns to the native tabs.
+
+```ts
+renderProfileTab: {
+    label: "Details",
+    priority: 1,
+    render({ user }) {
+        return user.bot ? null : { type: "text", text: user.username ?? user.id };
+    },
+},
+```
+
+Return `{ label, content }` from `render` to override the tab name for this profile. For example, `{ label: items.length + " Items", content: items }` shows the count and rows from one render. Returning plain content uses the registered label again. Switching tabs refreshes both the old and new tabs with their current `isSelected` values. Late results from before the switch are ignored.
+
+For expensive content, supply `isVisible({ user })` alongside `render`. The tab shows its registered label when the check passes and calls `render` only while selected. Both callbacks receive `isSelected` and may return promises. If you switch away while `isVisible` is pending, the old check cannot start a render. Without a visibility check, the tab renders even when inactive so it can return a custom label or hide itself.
+
+For multiple tabs use `addProfileTab(id, label, render, priority, isVisible)` and `removeProfileTab(id)` from `@api/ProfileTabs`. Higher priorities appear first. IDs belong to the plugin. Manifest tabs use the plugin name as their ID.
+
+Rows and stacks share the modal layout options for padding, size, borders, backgrounds and hover. Set `action` for a left click and `contextAction` for a right click. Right clicks include the pointer position in `event.pointer` when available. These actions do not count toward the 64 control IDs available for buttons, switches and other controls in each tab.
+
+For square cover art, return an `image` node with an HTTPS `src`. The default size is 48 pixels with an 8 pixel corner radius. Set `size` from 1 to 128 and `radius` up to half the size.
+
+The tab body scrolls as one list. A `scroll` node inside a tab keeps its children, gap and padding. Its own scroll ID and height limits have no effect.
+
+Default and muted text, headings and icons follow the profile theme. Rows and stacks with a solid background use that background to choose the foreground. Explicit hex colors stay unchanged.
+
+Only the selected tab can send control events. Actions fire `equicord:extension-action` and then `equicord:extension-click` with slot `profile_tab`, the plugin owner, tab ID, profile user ID and action. The selected tab renders again after the click handler, so update its state before awaiting other work. Cache network results since renders can repeat.
+
+Call `refreshProfileTab(userId, id)` from `@api/ProfileTabs` when an asynchronous update finishes. Omit `id` for the manifest tab. Only your selected tab on that profile renders again. Refreshing does not send a click event.
 
 ## Member list decorators
 
 The API is Equicord's: `renderMemberListDecorator(props)` in the manifest, or `addMemberListDecorator(identifier, render, onlyIn)` and `removeMemberListDecorator(identifier)` from `@api/MemberListDecorators`. `onlyIn` is `"guilds"` or `"dms"`. `props` has the `type` of the list (`"guild"` or `"dm"`), the `user`, the `channel` in the DM list and `isOwner` in a member list, as raw payloads, and `guildId`.
 
 There is no JSX here. `render` returns a decoration, an array of them or nothing. A decoration is `{ icon, text, color, background, size, tooltip, onClick }` with at least an `icon` (one of Phoenix's icon paths or an https URL) or a `text`.
+
+Set `colorDmName: true` on a decoration with a `color` to apply it to the DM name wrapper. The first such decoration sets the color.
 
 `render` runs on the JS thread when a row shows, at most once a second for each row, and its answer shows right after. Answer at once, a promise is ignored. Call `refreshMemberListDecorators(userId)` when something other than the row itself changed what it would return.
 
@@ -215,6 +255,8 @@ There is no JSX here. `render` returns a decoration, an array of them or nothing
 A row is `{ id, label, onClick(event) }`, and `event` has the `messageId`, `channelId`, `guildId` and `userId` the menu was opened on, where known, and the modifier keys held on the click. A boolean `checked` makes it a checkbox, with `radio: true` a radio row. A click does not change `checked`, call `updateContextMenuItem` for that. `danger` draws the row red. Use `color: "#rrggbb"` to request a custom label color. Unsupported renderers use the default. `icon` is one of Phoenix's icon paths, `after` and `before` place it next to the row with that label, and `requires` (`"guild"`, `"message"` and so on, see `equicord.d.ts`) hides it where that is missing.
 
 `render(context)` decides per opening, like the patch callbacks of Equicord. `context` has the `navId` and the ids the menu was opened on. The optional string fields `roleId`, `emojiId`, `stickerId` and `attachmentId` identify the clicked item. They require a recognized native Copy ID row. Role menus use the Copy Role ID callback. The expression picker and media viewer need a row ID of the form `devmode-copy-id-<id>`. Hide the action when the field is absent. On message menus, `context.selectedText` holds up to 16 KiB of selected UTF-8 text. It is absent for longer selections, when Phoenix has no `search-google` row or when the selection cannot be matched to the message. The callback runs on the JS thread once each time the menu opens, while Phoenix waits up to 100 ms, and returns what to change for this opening (`label`, `checked`, `danger`, `icon`, `children`, `onClick`), `{}` to show the row as it is, or null to hide it. A row whose plugin does not answer in time is hidden.
+
+`openContextMenu(event, navId, items)` opens a menu of your own at the pointer of a surface event. `items` is a function that returns rows with `id`, `label`, `action`, `checked` and `disabled`.
 
 `children` makes a submenu, with `{ type: "separator" }` for a line, and children can have children of their own. Radio rows show the same check mark as checkboxes. The server menu may show a row with `children` as a plain row.
 
@@ -231,6 +273,8 @@ A command with a `usage` string reads its own text instead: `execute(ctx)` gets 
 ## Audio
 
 `@api/AudioPlayer` is Equicord's AudioPlayer API. `audio` is a name from `defaultAudioNames()` such as `"message1"`, an https or localhost URL, or a data URI. Files on disk and blob URLs are not played. Volume goes from 0 to 100 and speed from 0.0625 to 16. Players stop with the plugin.
+
+Pass `{ analyze: true }` to `createAudioPlayer` to read signed 16-bit PCM at the playback position with `await player.samples`. Set `sampleCount` from 128 to 2048. The default is 128. The last frame can be shorter. The result is `null` if analysis is unavailable or fewer than 128 samples remain.
 
 `mixPcm(clips, duration, rate = 1)` returns a source for `playAudio` or `createAudioPlayer`. Each clip has `{ audio, offset, pitch }`. Offset and duration are in seconds. Pitch changes the speed and pitch of one clip, rate changes both for the whole mix. Later clips overwrite earlier samples where they overlap. The player uses the first channel of each integer PCM WAV. A mix can contain up to 512 clips from 32 sources of up to 1 MiB each and last up to 60 seconds before rate adjustment.
 
@@ -282,3 +326,15 @@ Copy your bundle from `dist/plugins` into that folder. A file there replaces the
 - The plugin was tried in a running Phoenix. Say on which platform.
 - New Rust behind it follows [style.md](style.md) and comes with its locator test.
 - The title is `feat(plugins): ...`, see [CONTRIBUTING.md](../CONTRIBUTING.md#pull-requests).
+
+## Testing GIF video previews
+
+GIF Collections uses FFmpeg to convert video previews. Add the directory containing the FFmpeg executable to your PATH, verify it with `ffmpeg -version`, then restart Phoenix so it inherits the updated PATH.
+
+## Voice message transcription
+
+Add FFmpeg and [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases)'s `whisper-cli` to your PATH and restart Phoenix. Select **Voice Transcript** on an Ogg message. The first use of each model asks before downloading it from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp). Equicord checks the size and SHA-256 before saving it under `models/whisper` in the Equicord data folder. You can also place the requested file there yourself.
+
+Choose a language code or leave it on `auto`. Translation produces English text. GPU mode needs a compatible CLI build. Turn GPU mode off to use a quantized CPU model. Clearing transcripts leaves downloaded models in place.
+
+For the offline test, set `EQUICORD_TEST_WHISPER` to a folder containing `ggml-tiny-q5_1.bin` and an `input.ogg` recording that says "blue umbrella". Run `cargo test -p equicord-loader --lib voice_message_transcriber -- --test-threads=1` after bundling the plugins.

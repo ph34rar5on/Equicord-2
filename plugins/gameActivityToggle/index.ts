@@ -1,4 +1,3 @@
-import { addHeaderBarButton, openHeaderBarButtonMenu, updateHeaderBarButton } from "@api/HeaderBar";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, Settings } from "@api/Settings";
 import { addUserAreaButton, openUserAreaButtonMenu, updateUserAreaButton } from "@api/UserArea";
@@ -31,13 +30,11 @@ const settings = definePluginSettings({
 let started = false;
 let removeSlot: (() => void) | undefined;
 let removeSettingsListener: (() => void) | undefined;
-let spotifyAccounts: Connection[] = [];
-const spotifyOverrides = new Map<string, boolean>();
+let spotifyAccounts: Connection[] | undefined;
+let spotifyRequest = 0;
 
-function currentSlot() {
-    return settings.store.location === "TOOLBOX"
-        ? { add: addHeaderBarButton, update: updateHeaderBarButton, openMenu: openHeaderBarButtonMenu }
-        : { add: addUserAreaButton, update: updateUserAreaButton, openMenu: openUserAreaButtonMenu };
+function toggleActivity() {
+    void ShowCurrentGame.updateSetting(old => old === false);
 }
 
 function buttonState() {
@@ -48,54 +45,57 @@ function buttonState() {
             : showGameActivity ? "equicord/user-area/game-controller.svg" : "equicord/user-area/game-controller-slash.svg",
         tooltip: showGameActivity ? "Disable Game Activity" : "Enable Game Activity",
         slash: settings.store.oldIcon && !showGameActivity,
-        contextMenu: true,
+        contextMenu: spotifyAccounts?.length !== 0,
         redGlow: !showGameActivity,
     };
 }
 
 function refreshButton() {
-    if (started && removeSlot) currentSlot().update(BUTTON_ID, buttonState());
+    if (started && removeSlot) updateUserAreaButton(BUTTON_ID, buttonState());
 }
 
-async function loadSpotifyAccounts(): Promise<void> {
-    try {
-        const { body } = await RestAPI.get<Connection[]>("/users/@me/connections");
-        if (!started || !Array.isArray(body)) return;
-        spotifyAccounts = body.filter(c => c.type === "spotify" && !c.revoked);
-    } catch {}
+function updateConnections(connections?: Connection[]) {
+    spotifyRequest++;
+    spotifyAccounts = connections?.filter(c => c.type === "spotify" && !c.revoked);
+    refreshButton();
 }
 
 function spotifyMenu(): Equicord.UiMenuItem[] {
-    return spotifyAccounts.map(account => {
-        const checked = spotifyOverrides.get(account.id) ?? Boolean(account.show_activity);
+    const accounts = spotifyAccounts ?? [];
+    return accounts.map(account => {
+        const checked = Boolean(account.show_activity);
         return {
             id: `vc-toggle-spotify-${account.id}`,
-            label: spotifyAccounts.length === 1 ? "Share Spotify Activity" : `Share Spotify Activity (${account.name})`,
+            label: accounts.length === 1 ? "Share Spotify Activity" : `Share Spotify Activity (${account.name})`,
             checked,
             action() {
-                spotifyOverrides.set(account.id, !checked);
+                if (!started || !removeSlot || spotifyAccounts !== accounts || Boolean(account.show_activity) !== checked) return;
+                account.show_activity = !checked;
                 RestAPI.patch({ url: `/users/@me/connections/${account.type}/${account.id}`, body: { show_activity: !checked } })
-                    .catch(() => spotifyOverrides.delete(account.id));
+                    .catch(() => { account.show_activity = checked; });
             },
         };
     });
 }
 
 async function openSpotifyMenu(): Promise<void> {
-    if (spotifyAccounts.length) void loadSpotifyAccounts();
-    else await loadSpotifyAccounts();
-    if (started && removeSlot && spotifyAccounts.length) currentSlot().openMenu(BUTTON_ID, spotifyMenu);
+    if (!spotifyAccounts) {
+        const request = ++spotifyRequest;
+        const response = await RestAPI.get<Connection[]>("/users/@me/connections").catch(() => null);
+        if (!started || !removeSlot || request !== spotifyRequest || !Array.isArray(response?.body)) return;
+        updateConnections(response.body);
+    }
+    if (spotifyAccounts?.length) openUserAreaButtonMenu(BUTTON_ID, spotifyMenu);
 }
 
 function registerButton() {
+    spotifyRequest++;
     removeSlot?.();
     removeSlot = undefined;
-    if (!started) return;
-    removeSlot = currentSlot().add(BUTTON_ID, {
+    if (!started || settings.store.location === "TOOLBOX") return;
+    removeSlot = addUserAreaButton(BUTTON_ID, {
         ...buttonState(),
-        onClick: () => {
-            void ShowCurrentGame.updateSetting(old => old === false);
-        },
+        onClick: toggleActivity,
         onContextMenu: () => {
             void openSpotifyMenu();
         },
@@ -118,11 +118,24 @@ definePlugin({
     isVencord: true,
     settings,
 
+    toolboxActions() {
+        if (settings.store.location !== "TOOLBOX") return null;
+        return { "Enable Game Activity": { checked: ShowCurrentGame.getSetting() !== false, action: toggleActivity } };
+    },
+
     start() {
         started = true;
         registerButton();
         removeSettingsListener = onUserSettingsChange(refreshButton);
-        void loadSpotifyAccounts();
+    },
+
+    gateway: {
+        READY(data: { connected_accounts?: Connection[]; }) {
+            updateConnections(Array.isArray(data.connected_accounts) ? data.connected_accounts : undefined);
+        },
+        USER_CONNECTIONS_UPDATE() {
+            updateConnections();
+        },
     },
 
     stop() {
@@ -131,7 +144,6 @@ definePlugin({
         removeSlot = undefined;
         removeSettingsListener?.();
         removeSettingsListener = undefined;
-        spotifyAccounts = [];
-        spotifyOverrides.clear();
+        updateConnections();
     },
 });

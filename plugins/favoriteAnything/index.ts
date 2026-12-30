@@ -1,6 +1,7 @@
 import { addContextMenuItem } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
 import { addExpressionPickerButton, updateExpressionPickerButton } from "@api/ExpressionPicker";
+import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, PermissionStore } from "@api/Stores";
@@ -19,48 +20,47 @@ const DISCORD_CDN_HOSTS = new Set([
     "images-ext-2.discordapp.net",
 ]);
 
-function isExpiringDiscordUrl(rawUrl: string): boolean {
-    const parsed = URL.parse(rawUrl);
-    if (!parsed || !DISCORD_CDN_HOSTS.has(parsed.hostname) || !/^\/(?:ephemeral-)?attachments\//.test(parsed.pathname)) return false;
-    const ex = parsed.searchParams.get("ex");
-    if (!ex) return true;
-    const expiryMs = parseInt(ex, 16) * 1000;
-    return Number.isNaN(expiryMs) || expiryMs - EXPIRY_THRESHOLD_MS < Date.now();
-}
-
-async function refreshDiscordUrls(urls: string[]): Promise<Map<string, string>> {
+async function refreshDiscordUrls(urls: string[]): Promise<void> {
+    const originals = new Map<string, string[]>();
+    for (const raw of urls) {
+        const url = URL.parse(raw);
+        if (!url || url.protocol !== "https:" || !DISCORD_CDN_HOSTS.has(url.host) || !/^\/(?:ephemeral-)?attachments\//.test(url.pathname)) continue;
+        const expiry = parseInt(url.searchParams.get("ex") ?? "", 16) * 1000;
+        if (expiry - EXPIRY_THRESHOLD_MS >= Date.now()) continue;
+        const clean = url.origin + url.pathname;
+        const group = originals.get(clean);
+        if (group) group.push(raw);
+        else originals.set(clean, [raw]);
+    }
     const map = new Map<string, string>();
-    const toRefresh = urls.filter(isExpiringDiscordUrl);
-    if (!toRefresh.length) return map;
-    try {
+    const toRefresh = [...originals.keys()];
+    const runId = currentRunId;
+    for (let i = 0; i < toRefresh.length; i += 50) {
+        const batch = toRefresh.slice(i, i + 50);
         const res = await RestAPI.post<{ refreshed_urls?: { original: string; refreshed?: string | null; }[]; }>({
             url: "/attachments/refresh-urls",
-            body: { attachment_urls: toRefresh.slice(0, 50) },
-        });
-        const list = res.body?.refreshed_urls;
-        if (Array.isArray(list)) {
-            let updated = false;
-            for (const entry of list) {
-                if (entry?.original && entry?.refreshed) {
-                    map.set(entry.original, entry.refreshed);
-                    for (const fav of favorites) {
-                        if (fav.url === entry.original) {
-                            fav.url = entry.refreshed;
-                            updated = true;
-                        }
-                        if (fav.preview === entry.original) {
-                            fav.preview = entry.refreshed;
-                            updated = true;
-                        }
-                    }
-                }
-            }
-            if (updated) persistFavorites();
+            body: { attachment_urls: batch },
+        }).catch(() => null);
+        if (!active || runId !== currentRunId) return;
+        if (!res?.ok || !Array.isArray(res.body?.refreshed_urls)) continue;
+        for (const entry of res.body.refreshed_urls) {
+            if (!entry?.refreshed || !batch.includes(entry.original)) continue;
+            const signed = URL.parse(entry.refreshed);
+            if (!signed || signed.origin + signed.pathname !== entry.original) continue;
+            for (const raw of originals.get(entry.original) ?? []) map.set(raw, entry.refreshed);
         }
-    } catch {
-        // Keep original URLs if refresh fails
     }
-    return map;
+    if (!map.size) return;
+    let updated = false;
+    for (const fav of favorites) {
+        const url = map.get(fav.url) ?? fav.url;
+        const preview = fav.preview && (map.get(fav.preview) ?? fav.preview);
+        if (url === fav.url && preview === fav.preview) continue;
+        fav.url = url;
+        fav.preview = preview;
+        updated = true;
+    }
+    if (updated) persistFavorites();
 }
 
 interface FavoriteEntry {
@@ -74,6 +74,8 @@ interface FavoriteEntry {
 }
 
 let favorites: FavoriteEntry[] = [];
+const embedButtons = new Map<string, Map<string, FavoriteEntry>>();
+let buttonId = 0;
 let active = false;
 let currentRunId = 0;
 const cleanups: (() => void)[] = [];
@@ -130,8 +132,17 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
     }
     if (attachmentId) return found;
     for (const e of msg.embeds ?? []) {
-        const thumbnail = e?.thumbnail?.proxy_url ?? e?.thumbnail?.url;
-        add(e?.image?.url || e?.video?.url || thumbnail, e?.title, { preview: thumbnail });
+        if (!e || e.type === "gifv") continue;
+        if (e.video) {
+            const proxy = e.video.proxy_url ?? e.video.proxyURL;
+            const preview = proxy ?? e.thumbnail?.proxy_url ?? e.thumbnail?.proxyURL ?? e.video.url;
+            add(proxy ? e.video.url : e.url ?? e.video.url, e.title, { preview });
+            continue;
+        }
+        for (const image of Array.isArray(e.images) && e.images.length ? e.images : [e.image]) {
+            if (!image?.url || image.animated || /\.gif(?:[?#]|$)/i.test(image.url)) continue;
+            add(image.url, e.title, { preview: image.proxy_url ?? image.proxyURL });
+        }
     }
     for (const sticker of msg.sticker_items ?? msg.stickers ?? []) {
         if (typeof sticker?.id !== "string" || !/^\d+$/.test(sticker.id)) continue;
@@ -167,9 +178,7 @@ function extractEntries(rawMsg: Record<string, any> | undefined, attachmentId?: 
     return found;
 }
 
-async function toggleMessageFavorites(event: Equicord.UiClickEvent, attachmentId?: string): Promise<void> {
-    const msg = await getContextMessage(event);
-    const items = extractEntries(msg, attachmentId);
+function toggleFavorites(items: FavoriteEntry[], messageId?: string): void {
     if (!items.length) return;
     const ids = new Set(items.map(entryKey));
     if ([...ids].every(id => favorites.some(f => entryKey(f) === id))) {
@@ -180,6 +189,7 @@ async function toggleMessageFavorites(event: Equicord.UiClickEvent, attachmentId
         }
     }
     persistFavorites();
+    refreshMessageAccessories(messageId);
 }
 
 function entryKey(entry: FavoriteEntry): string {
@@ -217,7 +227,7 @@ function publishFavorites(): void {
             lottieId: entryKind(entry) === "sticker"
                 ? URL.parse(entry.url)?.pathname.match(/^\/stickers\/(\d+)\.json$/)?.[1]
                 : undefined,
-            video: /\.(?:mp4|webm)(?:[?#]|$)/i.test(entry.url) ? entry.url : undefined,
+            video: /\.(?:mp4|webm)(?:[?#]|$)/i.test(entry.preview ?? entry.url) ? entry.preview ?? entry.url : undefined,
         })),
     });
 }
@@ -237,6 +247,7 @@ async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
     if (action.startsWith("remove:")) {
         favorites = favorites.filter(entry => entryKey(entry) !== id);
         persistFavorites();
+        refreshMessageAccessories();
     } else if (action.startsWith("pick:") && event.channelId && event.channelId !== "0") {
         const channel = ChannelStore.getChannel(event.channelId);
         if (!channel || !(channel.type === 1 || channel.type === 3 || PermissionStore.can(PermissionsBits.ATTACH_FILES, channel) || PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel))) return;
@@ -252,10 +263,12 @@ async function sendFavorite(channelId: string, target: FavoriteEntry): Promise<v
     const kind = entryKind(target);
     const url = URL.parse(target.url);
     const stickerId = target.stickerId ?? (kind === "sticker" ? url?.pathname.match(/^\/stickers\/(\d+)/)?.[1] : undefined);
-    const refreshed = stickerId ? undefined : (await refreshDiscordUrls([target.url])).get(target.url);
+    const runId = currentRunId;
+    if (!stickerId) await refreshDiscordUrls([target.url]);
+    if (!active || runId !== currentRunId || !favorites.includes(target)) return;
     const res = await RestAPI.post({
         url: `/channels/${channelId}/messages`,
-        body: stickerId ? { sticker_ids: [stickerId] } : { content: refreshed ?? target.url },
+        body: stickerId ? { sticker_ids: [stickerId] } : { content: target.url },
     });
     if (!res.ok) throw new Error("Send failed");
 }
@@ -295,13 +308,50 @@ definePlugin({
                 .filter((x): x is FavoriteEntry => x !== null);
         }
 
+        addMessageAccessory("FavoriteAnything", ({ message, messageId }) => {
+            embedButtons.delete(messageId);
+            const embeds = message.message_snapshots?.[0]?.message?.embeds ?? message.embeds;
+            if (!Array.isArray(embeds) || !embeds.length) return null;
+            const items = extractEntries({ embeds }).filter(item => URL.parse(item.url)?.protocol === "https:");
+            if (!items.length) return null;
+            const buttons = new Map<string, FavoriteEntry>();
+            const saved = new Set(favorites.map(entryKey));
+            const children = items.map((item): Equicord.UiNode => {
+                const action = `favorite-embed-${++buttonId}`;
+                buttons.set(action, item);
+                const selected = saved.has(entryKey(item));
+                return {
+                    type: "button",
+                    id: action,
+                    action,
+                    icon: "icons/Star.svg",
+                    label: items.length === 1 ? "" : item.filename.slice(0, 30),
+                    tooltip: `${selected ? "Unfavorite" : "Favorite"} ${item.filename}`,
+                    variant: selected ? "primary" : "secondary",
+                    size: "small",
+                };
+            });
+            embedButtons.set(messageId, buttons);
+            if (embedButtons.size > 1000) embedButtons.delete(embedButtons.keys().next().value!);
+            return { type: "row", gap: 4, wrap: true, children };
+        }, undefined, event => {
+            const item = embedButtons.get(event.messageId ?? "")?.get(event.action ?? "");
+            if (item) toggleFavorites([item], event.messageId);
+        });
+
         cleanups.push(
             addContextMenuItem("message", {
                 icon: "icons/Star.svg",
                 id: "vc-favorite-anything",
                 label: "Favorite Attachment",
                 render({ attachmentId }) {
-                    return { onClick: event => toggleMessageFavorites(event, attachmentId) };
+                    return {
+                        async onClick(event) {
+                            const runId = currentRunId;
+                            const message = await getContextMessage(event);
+                            if (active && currentRunId === runId) toggleFavorites(extractEntries(message, attachmentId), event.messageId);
+                        },
+                    };
                 },
             }),
             addExpressionPickerButton(PICKER_ID, {
@@ -315,6 +365,8 @@ definePlugin({
     stop() {
         active = false;
         currentRunId++;
+        removeMessageAccessory("FavoriteAnything");
+        embedButtons.clear();
         while (cleanups.length) cleanups.pop()?.();
         favorites = [];
     },

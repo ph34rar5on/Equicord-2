@@ -22,36 +22,4 @@ definePlugin({
     isVencord: true,
     tags: ["Emotes", "Servers"],
     settings,
-
-    gatewayBefore: {
-        READY(data: Record<string, any>) {
-            if (settings.store.shownEmojis !== "onlyUnicode" || !Array.isArray(data?.guilds)) return;
-            let changed = false;
-            for (const g of data.guilds) {
-                if (Array.isArray(g?.emojis) && g.emojis.length > 0) {
-                    g.emojis = [];
-                    changed = true;
-                }
-            }
-            if (changed) return data;
-        },
-        GUILD_CREATE(g: Record<string, any>) {
-            if (settings.store.shownEmojis === "onlyUnicode" && Array.isArray(g?.emojis) && g.emojis.length > 0) {
-                g.emojis = [];
-                return g;
-            }
-        },
-        GUILD_UPDATE(g: Record<string, any>) {
-            if (settings.store.shownEmojis === "onlyUnicode" && Array.isArray(g?.emojis) && g.emojis.length > 0) {
-                g.emojis = [];
-                return g;
-            }
-        },
-        GUILD_EMOJIS_UPDATE(data: Record<string, any>) {
-            if (settings.store.shownEmojis === "onlyUnicode" && Array.isArray(data?.emojis) && data.emojis.length > 0) {
-                data.emojis = [];
-                return data;
-            }
-        },
-    },
 });

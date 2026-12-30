@@ -128,6 +128,8 @@ unsafe fn msg_send_void_id(obj: Id, sel: Sel, arg: Id) {
 }
 
 extern "C" fn send_event_detour(this: Id, sel: Sel, event: Id) {
+    let mut middle = false;
+    let mut released = false;
     if !event.is_null() {
         let sel_type = SEL_TYPE.load(Ordering::Relaxed) as Sel;
         let sel_mods = SEL_MODIFIERS.load(Ordering::Relaxed) as Sel;
@@ -143,7 +145,10 @@ extern "C" fn send_event_detour(this: Id, sel: Sel, event: Id) {
                 if (cmd_opt || ctrl_shift) && devtools::toggle() {
                     return;
                 }
-            } else if code == KEY_F1 && settings_model::get_or("plugins.NoF1.enabled", false) {
+            } else if code == KEY_F1
+                && mods & (MOD_SHIFT | MOD_CTRL | MOD_OPT | MOD_CMD) == 0
+                && settings_model::get_or("plugins.NoF1.enabled", false)
+            {
                 return;
             }
         } else if ev_type == NS_EVENT_TYPE_LEFT_MOUSE_DOWN {
@@ -157,10 +162,13 @@ extern "C" fn send_event_detour(this: Id, sel: Sel, event: Id) {
             }
             let sel_btn = SEL_BUTTON_NUMBER.load(Ordering::Relaxed) as Sel;
             if !sel_btn.is_null() && unsafe { msg_send_u64(event, sel_btn) } == 2 {
+                middle = true;
+                released = ev_type == NS_EVENT_TYPE_OTHER_MOUSE_UP;
                 LAST_MIDDLE_CLICK_MS.store(now_ms(), Ordering::Release);
             }
         }
     }
+    let _dispatch = super::middle_click_tweaks::MouseDispatch::new(middle, released);
     let orig = ORIG_SEND_EVENT.load(Ordering::Acquire);
     if orig != 0 {
         let f: extern "C" fn(Id, Sel, Id) = unsafe { std::mem::transmute(orig) };

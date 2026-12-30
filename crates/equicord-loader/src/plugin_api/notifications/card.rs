@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ops::ControlFlow;
 use std::sync::Mutex;
@@ -72,9 +72,22 @@ pub struct Card {
     pub toast: Option<Toast>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ToastTimer(Option<Instant>);
+
+impl ToastTimer {
+    fn elapsed(self, now: Instant) -> Duration {
+        self.0.map_or(Duration::ZERO, |start| now.duration_since(start))
+    }
+
+    fn shown(&mut self, now: Instant) {
+        self.0.get_or_insert(now);
+    }
+}
+
 struct State {
     cards: VecDeque<Card>,
-    toasts: Vec<(Card, Duration)>,
+    toasts: Vec<(Card, ToastTimer)>,
     elapsed: Duration,
     drawn: bool,
     missed: usize,
@@ -137,7 +150,7 @@ pub fn push(card: Card) {
     let mut state = state();
     let mut dropped = Vec::new();
     if let Some(toast) = card.toast {
-        state.toasts.push((card, Duration::ZERO));
+        state.toasts.push((card, ToastTimer::default()));
         let beside = |card: &Card| card.toast.is_some_and(|other| other.corner == toast.corner);
         let mut over = state
             .toasts
@@ -166,18 +179,28 @@ pub fn push(card: Card) {
     super::wake();
 }
 
+pub(super) fn set_toast_icon(id: u64, icon: &'static str) {
+    let mut state = state();
+    let Some((card, _)) = state.toasts.iter_mut().find(|(card, _)| card.id == id) else {
+        return;
+    };
+    card.icon = Some(icon);
+    drop(state);
+    redraw();
+}
+
 pub fn miss() {
     let mut state = state();
     state.missed += 1;
     tick(&mut state);
 }
 
-fn close(id: u64) -> Option<Card> {
+fn close(id: u64, context_menu: bool) -> Option<Card> {
     let mut state = state();
     if let Some(at) = state.toasts.iter().position(|(card, _)| card.id == id) {
         let (card, _) = state.toasts.remove(at);
         drop(state);
-        emit(CLOSE_EVENT, id);
+        crate::bridge::dispatch_event(CLOSE_EVENT, json!({ "id": id, "contextMenu": context_menu }));
         redraw();
         return Some(card);
     }
@@ -193,7 +216,7 @@ fn close(id: u64) -> Option<Card> {
         tick(&mut state);
     }
     drop(state);
-    emit(CLOSE_EVENT, card.id);
+    crate::bridge::dispatch_event(CLOSE_EVENT, json!({ "id": card.id, "contextMenu": context_menu }));
     redraw();
     Some(card)
 }
@@ -237,17 +260,17 @@ fn tick(state: &mut State) {
             let mut state = self::state();
             let hovered = TOAST_HOVERED.load(Ordering::Relaxed);
             let mut expired = Vec::new();
-            state.toasts.retain_mut(|(card, elapsed)| {
+            let now = Instant::now();
+            state.toasts.retain_mut(|(card, timer)| {
                 let limit = card.toast.and_then(|toast| toast.timeout).unwrap_or_else(timeout);
                 if card.id == hovered {
-                    *elapsed = Duration::ZERO;
+                    timer.0 = timer.0.map(|_| now);
                     return true;
                 }
                 if card.permanent || limit.is_zero() {
                     return true;
                 }
-                *elapsed += passed;
-                if *elapsed < limit {
+                if timer.elapsed(now) < limit {
                     return true;
                 }
                 expired.push(card.id);
@@ -302,7 +325,7 @@ fn tick(state: &mut State) {
             let expired = state.elapsed >= limit;
             drop(state);
             if expired {
-                close(id);
+                close(id, false);
             } else {
                 redraw();
             }
@@ -323,13 +346,13 @@ fn on_click(id: [u64; 2], _app: *mut c_void) {
         Click::Restart => crate::patches::relaunch::request(),
     }
     if card.dismiss_on_click {
-        close(card.id);
+        close(card.id, false);
     }
 }
 
 fn on_dismiss(id: &str, _app: *mut c_void) {
     if let Ok(id) = id.parse() {
-        close(id);
+        close(id, true);
     }
 }
 
@@ -438,7 +461,7 @@ fn frame(g: &Gpui, card: &Card, elapsed: Duration) -> Div {
     let header = g.child(header, title);
     let cross = g.hover_icon("icons/XSmall.svg", 20.0, [0.0, 0.0, 0.7, 1.0], TEXT);
     let cross = g.attach_left_click_ids(cross, [card.id, 0], |id, _| {
-        close(id[0]);
+        close(id[0], false);
     });
     content = g.child(content, g.child(header, cross));
     if !card.body.is_empty() {
@@ -508,6 +531,8 @@ pub fn overlay() -> Vec<[u64; 4]> {
         settings_model::value("notifications.position").is_none_or(|position| position.as_str() != Some("top-right"));
     let queued = if bottom { Corner::BottomRight } else { Corner::TopRight };
     let mut columns = Vec::new();
+    let now = Instant::now();
+    let mut shown = HashSet::new();
     columns.extend(crate::plugin_api::notices::banner::overlay());
     for corner in [
         Corner::TopLeft,
@@ -519,12 +544,14 @@ pub fn overlay() -> Vec<[u64; 4]> {
         let mut frames: Vec<Div> = card
             .iter()
             .filter(|_| corner == queued)
+            .map(|(card, elapsed)| (card, *elapsed))
             .chain(
                 toasts
                     .iter()
-                    .filter(|(card, _)| card.toast.is_some_and(|toast| toast.corner == corner)),
+                    .filter(|(card, _)| card.toast.is_some_and(|toast| toast.corner == corner))
+                    .map(|(card, timer)| (card, timer.elapsed(now))),
             )
-            .map(|(card, elapsed)| frame(&g, card, *elapsed))
+            .map(|(card, elapsed)| frame(&g, card, elapsed))
             .collect();
         if frames.is_empty() {
             continue;
@@ -550,12 +577,28 @@ pub fn overlay() -> Vec<[u64; 4]> {
                 style.px::<1>(style.layout.padding, 48.0);
             }
         });
-        columns.extend(g.deferred(frames.into_iter().fold(column, |column, frame| g.child(column, frame))));
+        if let Some(element) = g.deferred(frames.into_iter().fold(column, |column, frame| g.child(column, frame))) {
+            columns.push(element);
+            shown.extend(
+                toasts
+                    .iter()
+                    .filter(|(card, timer)| timer.0.is_none() && card.toast.is_some_and(|toast| toast.corner == corner))
+                    .map(|(card, _)| card.id),
+            );
+        }
+    }
+    if !shown.is_empty() {
+        let now = Instant::now();
+        for (card, timer) in &mut state().toasts {
+            if shown.contains(&card.id) {
+                timer.shown(now);
+            }
+        }
     }
     columns
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "quickjs"))]
 pub fn drain() -> Vec<Card> {
     let mut state = state();
     let toasts: Vec<Card> = state.toasts.drain(..).map(|(card, _)| card).collect();
@@ -566,6 +609,18 @@ pub fn drain() -> Vec<Card> {
 mod tests {
     use crate::utils::image::testing::load;
     use crate::utils::pins::{Offset, Pins};
+
+    #[test]
+    fn a_toast_starts_timing_on_its_first_frame() {
+        use std::time::{Duration, Instant};
+
+        let mut timer = super::ToastTimer::default();
+        let first = Instant::now() + Duration::from_secs(10);
+        assert_eq!(timer.elapsed(first), Duration::ZERO);
+        timer.shown(first);
+        timer.shown(first + Duration::from_secs(1));
+        assert_eq!(timer.elapsed(first + Duration::from_secs(2)), Duration::from_secs(2));
+    }
 
     #[test]
     fn locates_the_window_size() {

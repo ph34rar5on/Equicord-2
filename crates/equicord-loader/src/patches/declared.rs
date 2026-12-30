@@ -6,16 +6,16 @@ use serde_json::Value;
 use crate::utils::arm64::{self, Ins};
 use crate::utils::image::Image;
 
-struct Site {
-    addr: usize,
-    original: Vec<u8>,
-    replace: Vec<u8>,
+pub(super) struct Site {
+    pub(super) addr: usize,
+    pub(super) original: Vec<u8>,
+    pub(super) replace: Vec<u8>,
 }
 
-struct Patched {
-    plugin: String,
-    sites: Vec<Site>,
-    applied: bool,
+pub(super) struct Patched {
+    pub(super) plugin: String,
+    pub(super) sites: Vec<Site>,
+    pub(super) applied: bool,
 }
 
 static PATCHED: Mutex<Vec<Patched>> = Mutex::new(Vec::new());
@@ -220,7 +220,7 @@ fn locate(image: &Image, platform: &str, patch: &Value, taken: &[Range]) -> Resu
     })
 }
 
-fn write(patched: &mut Patched, applied: bool) -> Result<(), String> {
+pub(super) fn write(patched: &mut Patched, applied: bool) -> Result<(), String> {
     if patched.applied == applied {
         return Ok(());
     }

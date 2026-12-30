@@ -1,10 +1,15 @@
+import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption } from "@api/Commands";
 import { addGifPickerButton, updateGifPickerButton } from "@api/GifPicker";
+import { isPluginEnabled } from "@api/PluginManager";
 import { RestAPI } from "@api/RestAPI";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, migrateSettingsFromPlugin, Settings } from "@api/Settings";
+import { FrecencyStore, SelectedChannelStore } from "@api/Stores";
 import * as Storage from "@api/Storage";
 import { getLegacyUserSetting } from "@api/UserSettings";
 import { Devs } from "@utils/constants";
+import { insertTextIntoChatInputBox } from "@utils/discord";
 import { log } from "@utils/Logger";
+import { openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 import { readPublicKlipyGifs } from "./klipyWeb";
@@ -19,10 +24,12 @@ type Provider = typeof providerOptions[number]["value"];
 
 interface GifItem {
     id: string;
-    provider: Provider;
+    provider: Provider | "favorite";
     title: string;
     url: string;
     preview?: string;
+    /** A video to take the preview from when there is no image. */
+    video?: string;
     width: number;
     height: number;
 }
@@ -93,7 +100,7 @@ function getGiphyLang(): string {
 }
 
 function selectedProviders(): Provider[] {
-    const saved = Storage.get<Provider | Provider[]>("provider", ["tenor"]);
+    const saved = Storage.get<Provider | Provider[]>("provider", Settings.plugins.GifProviderSwitcher?.provider ?? ["tenor"]);
     const configured = Array.isArray(saved) ? saved : [saved];
     const valid = new Set<string>(providerOptions.map(o => o.value));
     const ordered: Provider[] = [];
@@ -348,6 +355,24 @@ function registerShare(item: GifItem, term: string) {
     }
 }
 
+// The picker's favourites, newest first. Phoenix's own GIF tab has no favourites view Equicord can open.
+async function favoriteItems(): Promise<GifItem[]> {
+    const gifs = (await FrecencyStore.load()).favoriteGifs?.gifs ?? {};
+    return Object.entries(gifs)
+        .sort(([, a], [, b]) => (b.order ?? 0) - (a.order ?? 0))
+        .flatMap(([url, gif]): GifItem[] => {
+            if (!/^https:\/\/[^\s<>]+$/.test(url)) return [];
+            const src = typeof gif.src === "string" && /^https:\/\/[^\s<>]+$/.test(gif.src) ? gif.src : undefined;
+            return [{
+                id: "favorite:" + url, provider: "favorite", title: "Favorite GIF", url,
+                preview: gif.format === 2 ? undefined : src,
+                video: gif.format === 2 ? src : undefined,
+                width: gif.width > 0 ? gif.width : 1,
+                height: gif.height > 0 ? gif.height : 1,
+            }];
+        });
+}
+
 function interleave(settled: PromiseSettledResult<GifItem[]>[], limit: number): GifItem[] {
     const pages = settled.flatMap(page => page.status === "fulfilled" ? [page.value] : []);
     const items: GifItem[] = [];
@@ -365,6 +390,9 @@ type PickerMode = "home" | "loading" | "results" | "empty" | "error" | "rate-lim
 let pickerMode: PickerMode = "home";
 let pickerQuery = "";
 let pickerTrending = false;
+let pickerFavorites = false;
+let frecencyRequested = false;
+let changingFavorite = false;
 let pickerItems: GifItem[] = [];
 let pickerSuggestions: string[] = [];
 let pickerTimer = 0;
@@ -374,21 +402,32 @@ let pickerCategoryPage: Awaited<ReturnType<typeof fetchCategoryPage>> = { catego
 
 function publishPicker(): void {
     if (!active) return;
+    const favorites = FrecencyStore.getCurrentValue?.()?.favoriteGifs?.gifs;
+    if (!favorites && !frecencyRequested && pickerItems.some(item => item.preview || item.video)) {
+        frecencyRequested = true;
+        void FrecencyStore.load?.().then(() => publishPicker()).catch(() => {});
+    }
     updateGifPickerButton(PICKER_ID, {
+        closeOnPick: true,
         providers: selectedProviders(),
         query: pickerQuery,
         trending: pickerTrending,
         mode: pickerMode,
         request: pickerRequest,
-        items: pickerItems,
+        items: pickerItems.map(item => ({
+            ...item,
+            favorite: favorites?.[item.url] ? true : item.preview || item.video ? false : undefined,
+        })),
         suggestions: pickerSuggestions,
         categories: pickerCategoryPage.categories,
         trendingPreview: pickerCategoryPage.preview ?? "",
+        emptyLabel: pickerFavorites ? "No favorite GIFs yet" : undefined,
     });
 }
 
 function queuePickerSearch(delay = 0): void {
     clearTimeout(pickerTimer);
+    pickerFavorites = false;
     const request = ++pickerRequest;
     pickerMode = pickerQuery.trim() || pickerTrending ? "loading" : "home";
     pickerItems = [];
@@ -419,6 +458,13 @@ async function loadPicker(request: number): Promise<void> {
     }
 
     const limit = pickerTrending ? 50 : 100;
+    if (term) {
+        void fetchSuggestions(term, primary).then(items => {
+            if (!active || request !== pickerRequest) return;
+            pickerSuggestions = items;
+            publishPicker();
+        });
+    }
     const settled = await Promise.allSettled(chosen.map(provider => searchProvider(provider, term, limit)));
     if (!active || request !== pickerRequest) return;
     for (const [index, page] of settled.entries()) {
@@ -432,13 +478,6 @@ async function loadPicker(request: number): Promise<void> {
         pickerMode = settled.some(page => page.reason instanceof KlipyRateLimited) ? "rate-limited" : "error";
     }
     publishPicker();
-
-    if (term && pickerItems.length) {
-        const items = await fetchSuggestions(term, primary);
-        if (!active || request !== pickerRequest) return;
-        pickerSuggestions = items;
-        publishPicker();
-    }
 }
 
 async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
@@ -455,6 +494,29 @@ async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
         return;
     }
 
+    if (action === "favorites") {
+        clearTimeout(pickerTimer);
+        const request = ++pickerRequest;
+        pickerQuery = "";
+        pickerTrending = false;
+        pickerFavorites = true;
+        pickerMode = "loading";
+        pickerItems = [];
+        pickerSuggestions = [];
+        publishPicker();
+        try {
+            const items = await favoriteItems();
+            if (!active || request !== pickerRequest) return;
+            pickerItems = items;
+            pickerMode = items.length ? "results" : "empty";
+        } catch {
+            if (request !== pickerRequest) return;
+            pickerMode = "error";
+        }
+        publishPicker();
+        return;
+    }
+
     if (action === "open" || action === "home" || action === "trending" || action === "clear" || action === "query"
         || action.startsWith("category:") || action.startsWith("suggestion:")) {
         const term = ["open", "home", "trending", "clear"].includes(action) ? "" : event.value;
@@ -465,12 +527,40 @@ async function onPickerAction(event: Equicord.UiClickEvent): Promise<void> {
         return;
     }
 
+    if (action === "star") {
+        const item = pickerItems.find(item => item.id === event.value);
+        if (!item || changingFavorite) return;
+        changingFavorite = true;
+        try {
+            const favorite = !(await FrecencyStore.load()).favoriteGifs?.gifs?.[item.url];
+            const src = item.preview ?? item.video ?? "";
+            if (favorite && !src) return;
+            await FrecencyStore.setFavoriteGif({
+                url: item.url, src, width: item.width, height: item.height, format: item.video ? 2 : 1, favorite,
+            });
+            if (!favorite && pickerFavorites) {
+                pickerItems = pickerItems.filter(other => other !== item);
+                if (!pickerItems.length) pickerMode = "empty";
+            }
+            publishPicker();
+        } catch {
+            showToast?.("Could not update GIF favorites", "critical");
+        } finally {
+            changingFavorite = false;
+        }
+        return;
+    }
+
     if (action !== "pick") return;
     const item = pickerItems.find(item => item.id === event.value);
     if (!item) return;
     const channelId = event.channelId;
-    if (!channelId || channelId === "0") {
+    if (!channelId || channelId === "0" || SelectedChannelStore.getChannelId() !== channelId) {
         showToast?.("Could not find the channel to send this GIF.", "critical");
+        return;
+    }
+    if (isPluginEnabled("GifPaste") || event.shiftKey) {
+        insertTextIntoChatInputBox(item.url);
         return;
     }
     const term = pickerQuery.trim();
@@ -514,6 +604,8 @@ const settings = definePluginSettings({
     },
 });
 
+migrateSettingsFromPlugin("GifProviderSwitcher", "TenorGifSearch", "enabled", "provider");
+
 definePlugin({
     name: "GifProviderSwitcher",
     description: "Allows you to use Tenor or Giphy GIF search instead of Klipy",
@@ -521,6 +613,56 @@ definePlugin({
     authors: [Devs.Lunascape, Devs.Ven],
     isVencord: true,
     settings,
+
+    commands: [{
+        name: "tenor",
+        description: "Search your GIF providers and insert a GIF into the draft",
+        inputType: ApplicationCommandInputType.BUILT_IN,
+        options: [{ name: "query", description: "Search GIFs", type: ApplicationCommandOptionType.STRING, required: true }],
+        execute(args, { channel }) {
+            const term = findOption(args, "query", "").trim();
+            if (!term) return;
+            let closed = false;
+            let results: GifItem[] = [];
+            const modal = openModal({
+                title: `GIFs for ${term}`,
+                body: { type: "text", text: "Searching..." },
+                onClose() { closed = true; },
+                onAction(action) {
+                    const item = results.find(gif => gif.id === action);
+                    if (!active || closed || !item) return;
+                    if (SelectedChannelStore.getChannelId() !== channel.id) {
+                        showToast?.("Switch back to the original channel to insert this GIF.", "danger");
+                        return;
+                    }
+                    closed = true;
+                    insertTextIntoChatInputBox(item.url);
+                    modal.close();
+                },
+            });
+            const providers = selectedProviders();
+            void Promise.allSettled(providers.map(provider => searchProvider(provider, term, 20))).then(pages => {
+                if (!active || closed) return;
+                results = interleave(pages, 20);
+                if (!results.length) {
+                    const failed = pages.every(page => page.status === "rejected");
+                    modal.update({ body: { type: "text", text: failed ? "GIF search failed." : "No GIFs found." } });
+                    return;
+                }
+                modal.update({ body: {
+                    type: "scroll", maxHeight: 440, gap: 8,
+                    children: results.map((item): Equicord.UiNode => ({
+                        type: "row", align: "center", gap: 10, action: item.id,
+                        children: [
+                            ...(item.preview ? [{ type: "image" as const, src: item.preview, width: 96, height: 72, radius: 4 }] : []),
+                            { type: "text", text: item.title, flexGrow: 1 },
+                            { type: "button", id: item.id, label: "Insert", action: item.id },
+                        ],
+                    })),
+                } });
+            });
+        },
+    }],
 
     start() {
         active = true;
@@ -536,6 +678,8 @@ definePlugin({
         clearTimeout(pickerTimer);
         pickerRequest++;
         pickerQuery = "";
+        pickerFavorites = false;
+        frecencyRequested = false;
         pickerTrending = false;
         pickerMode = "home";
         pickerItems = [];

@@ -1,9 +1,10 @@
 import * as DataStore from "@api/DataStore";
-import { Settings } from "@api/Settings";
+import { plugins } from "@api/PluginManager";
+import { Settings, SettingsStore } from "@api/Settings";
 import { UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { openModal } from "@utils/modal";
-import { listPluginSettings } from "@utils/native";
+import { listPluginSettings, relaunch } from "@utils/native";
 import definePlugin from "@utils/types";
 
 const KNOWN_KEY = "NewPluginsManager_knownSettings";
@@ -16,11 +17,25 @@ type PluginChange = { name: string; isNew: boolean };
 let hasSeen = false;
 let fallbackTimer: number | undefined;
 let running = false;
-let activeModal: Equicord.CustomModalHandle | undefined;
+let closeChanges: (() => void) | undefined;
 
 function showChanges(changes: PluginChange[], known: PluginSettings): void {
     const title = `New Plugins and Settings (${changes.length})`;
     let hide = false;
+    let editing = false;
+    let saving = false;
+    const original = new Map<string, boolean>();
+    const pending = new Set<string>();
+    const cards: Equicord.UiNode[] = [];
+    const required: Equicord.UiNode[] = [];
+    for (const { name, isNew } of changes) {
+        const plugin = plugins[name];
+        const group = plugin?.required ? required : cards;
+        if (relaunch && plugin?.requiresRestart && !plugin.required)
+            original.set(`plugins.${name}.enabled`, Settings.plugins[name]?.enabled ?? plugin.enabledByDefault);
+        group.push({ type: "plugin_card", name, isNew });
+    }
+    if (required.length) cards.push({ type: "text", text: "Required Plugins", weight: 600 }, ...required);
 
     const body = (): Equicord.UiNode => ({
         type: "stack",
@@ -38,7 +53,7 @@ function showChanges(changes: PluginChange[], known: PluginSettings): void {
                 id: "new-plugins",
                 maxHeight: 408,
                 gap: 8,
-                children: changes.map(({ name, isNew }) => ({ type: "plugin_card", name, isNew })),
+                children: cards,
             },
             {
                 type: "row",
@@ -47,30 +62,52 @@ function showChanges(changes: PluginChange[], known: PluginSettings): void {
                 flexShrink: 0,
                 children: [
                     { type: "checkbox", label: "Don't show this again", value: hide, action: "hide" },
-                    { type: "button", id: "continue", label: "Continue", variant: "primary", action: "continue" },
+                    { type: "button", id: "continue", label: pending.size ? "Restart" : "Continue", variant: "primary", action: pending.size ? "restart" : "continue" },
                 ],
             },
         ],
     });
+
+    function onToggle(value: boolean, path: string) {
+        const restart = pending.size > 0;
+        if (original.get(path) === value) pending.delete(path);
+        else pending.add(path);
+        if (!editing && restart !== (pending.size > 0)) modal.update({ body: body() });
+    }
+
+    function cleanup() {
+        for (const path of original.keys()) SettingsStore.removeChangeListener(path, onToggle);
+        if (closeChanges === close) closeChanges = undefined;
+    }
 
     const modal = openModal({
         title,
         size: "md",
         body: body(),
         async onAction(action) {
+            if (saving || closeChanges !== close) return;
             if (action === "hide") {
                 hide = !hide;
                 modal.update({ body: body() });
-            } else if (action === "continue") {
-                await DataStore.set(KNOWN_KEY, known);
-                modal.close();
-                activeModal = undefined;
+            } else if (action === "continue" || action === "restart") {
+                if ((action === "restart") !== (pending.size > 0)) return;
+                saving = true;
+                try {
+                    await DataStore.set(KNOWN_KEY, known);
+                } finally {
+                    saving = false;
+                }
+                if (closeChanges !== close) return;
+                close();
                 if (hide) Settings.plugins.NewPluginsManager.enabled = false;
+                if (action === "restart" && pending.size) relaunch?.();
             } else if (action === "back") {
+                editing = false;
                 modal.update({ title, size: "md", body: body() });
             } else if (action.startsWith("settings:")) {
                 const name = action.slice("settings:".length);
                 if (!changes.some(change => change.name === name)) return;
+                editing = true;
                 modal.update({
                     title: name,
                     size: "lg",
@@ -85,13 +122,17 @@ function showChanges(changes: PluginChange[], known: PluginSettings): void {
                 });
             }
         },
-        onClose() {
-            activeModal = undefined;
-        },
+        onClose: cleanup,
     });
 
+    function close() {
+        cleanup();
+        modal.close();
+    }
+
     if (modal.native) {
-        activeModal = modal;
+        closeChanges = close;
+        for (const path of original.keys()) SettingsStore.addChangeListener(path, onToggle);
         hasSeen = true;
     }
 }
@@ -151,8 +192,7 @@ definePlugin({
             clearTimeout(fallbackTimer);
             fallbackTimer = undefined;
         }
-        activeModal?.close();
-        activeModal = undefined;
+        closeChanges?.();
     },
 
     gateway: {

@@ -119,11 +119,20 @@ fn save_active_answers(host: &Image) -> Option<String> {
 fn on_attach() {
     let attach_started = Instant::now();
     let host = Image::host();
+    if let Some(build) = host.as_ref().and_then(|image| image.build().ok())
+        && let Some((_, id)) = build.split_once('-')
+    {
+        let _ = plugins::natives::PHOENIX_BUILD.set(id.to_owned());
+    }
     let answers = host.as_ref().map(restore_answers);
     plugins::register_native();
     let mut status = vec![
         host.as_ref()
             .map_or_else(|| "gate: host image not found".to_owned(), patches::gate::open),
+        host.as_ref().map_or_else(
+            || "app access: host image not found".to_owned(),
+            patches::app_access::open,
+        ),
     ];
     status.extend(answers.iter().map(|answers| match answers {
         Ok((_, restored)) => restored.clone(),
@@ -226,6 +235,10 @@ fn on_attach() {
         crate::plugin_api::message_decorations::install,
     ));
     status.push(host.as_ref().map_or_else(
+        || "TypingTweaks: host image not found".to_owned(),
+        crate::plugin_api::typing_tweaks::install,
+    ));
+    status.push(host.as_ref().map_or_else(
         || "theme_engine: host image not found".to_owned(),
         components::theme_engine::install,
     ));
@@ -233,33 +246,72 @@ fn on_attach() {
         #[cfg(windows)]
         status.push(patches::text_gamma::install(host));
         status.push(patches::disable_call_idle::install(host));
+        status.push(patches::custom_idle::install(host));
+        status.push(patches::vc_double_click::install(host));
         status.push(patches::unlimited_accounts::install(host));
         status.push(patches::bypass_pin_prompt::install(host));
         status.push(patches::limitless_screenshare::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::limitless_screenshare::presets::install(host));
+        status.push(patches::loading_quotes::install(host));
+        status.push(patches::media_playback_speed::install(host));
         status.push(patches::streaming_codec_disabler::install(host));
         status.push(patches::no_rpc::install(host));
         status.push(patches::volume_booster::install(host));
         status.push(patches::block_krisp::install(host));
         status.push(patches::unlocked_avatar_zoom::install(host));
+        status.push(patches::full_vc_pfp::install(host));
         status.push(patches::no_mosaic::install(host));
+        status.push(patches::no_onboarding_delay::install(host));
         status.extend(patches::never_pause_previews::install(host));
         status.push(patches::better_upload_button::install(host));
+        #[cfg(target_arch = "x86_64")]
+        status.push(patches::better_youtube_embeds::install(host));
         status.push(patches::no_typing_animation::install(host));
         status.push(patches::gif_paste::install(host));
         status.push(patches::better_folders::install(host));
+        status.push(patches::custom_folder_icons::install(host));
         status.push(patches::middle_click_tweaks::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::instant_screenshare::install(host));
         #[cfg(any(target_os = "macos", target_arch = "aarch64"))]
         status.push(patches::middle_click_tweaks::install_keyboard(host));
-        status.push(patches::blur_nsfw::install(host));
         status.push(patches::better_gif_picker::install(host));
+        status.push(patches::better_plus_reacts::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::whitelisted_emojis::install(host));
+        status.push(patches::better_poll_details::install(host));
+        status.push(patches::better_search::install(host));
+        status.push(patches::better_sessions::install(host));
+        #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
         status.push(components::gif_picker::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::clean_channel_name::install(host));
         status.push(patches::cleaner_channel_groups::install(host));
         #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::channel_badges::install(host));
+        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos")))]
+        status.push(patches::channel_tabs::install(host));
+        status.push(patches::drag_favorite_emotes::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::content_warning::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::copy_file_contents::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::crash_handler::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::clips_enhancements::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::clip_experiments::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
         status.push(patches::declutter::install(host));
+        status.push(patches::picture_in_picture::install(host));
         status.push(patches::plain_folder_icon::install(host));
         status.push(patches::color_sighted::install(host));
+        status.push(patches::custom_user_colors::install(host));
         status.push(patches::better_activities::install(host));
+        status.push(patches::banners_everywhere::install(host));
+        status.push(patches::decor::install(host));
         status.push(patches::no_role_headers::install(host));
         status.push(patches::force_owner_crown::install(host));
         status.push(patches::clickable_roles::install(host));
@@ -269,20 +321,33 @@ fn on_attach() {
         status.push(patches::always_expand_profiles::install(host));
         status.push(patches::always_expand_roles::install(host));
         status.extend(patches::always_trust::install(host));
+        status.extend(patches::at_someone::install(host));
         status.push(patches::mic_loopback_tester::install(host));
         status.push(crate::plugin_api::self_voice::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::vc_panel_settings::install(host));
         status.push(crate::plugin_api::speaking::install(host));
         status.push(crate::plugin_api::messages_loaded::install(host));
         status.push(patches::font_loader::install(host));
         status.extend(patches::native_audio::install(host));
         status.push(patches::message_alerts::install(host));
         status.push(patches::open_channel::install(host));
+        status.push(patches::authorize_page::install(host));
+        status.push(patches::account_panel_server_profile::install(host));
         status.push(crate::plugin_api::streamer_mode::install(host));
         status.push(crate::plugin_api::relative_time::install(host));
         status.push(crate::plugin_api::composer::install(host));
         status.push(crate::plugin_api::self_video::install(host));
         status.push(patches::anonymise_file_names::install(host));
         status.push(patches::auto_zipper::install(host));
+        status.push(patches::edit_attachments::install(host));
+        status.push(patches::fix_codeblock_gap::install(host));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        status.push(patches::fix_spotify_embeds::install(host));
+        status.push(patches::normalize_message_links::install(host));
+        status.push(patches::no_unblock_to_jump::install(host));
+        status.push(patches::permission_free_will::install(host));
+        status.push(patches::always_animate::install(host));
     } else {
         status.push("native_plugins: host image not found".to_owned());
     }
@@ -301,6 +366,24 @@ fn on_attach() {
     // Install the sidebar before Phoenix can open settings.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let settings = host.as_ref().map(components::settings::install);
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    if let Some(image) = host.as_ref() {
+        let gpui = crate::plugin_api::profile_sections::tabs::install(image);
+        let leyline = crate::plugin_api::profile_sections::leyline::install(image);
+        if (gpui.is_ok() || leyline.is_ok())
+            && let Err(err) = crate::plugin_api::profile_sections::tabs::install_open(image)
+        {
+            status.push(format!("profile_tabs: cannot reset tabs on open, {err}"));
+        }
+        status.push(match gpui {
+            Ok(()) => "profile_tabs: hooked the GPUI tab body".into(),
+            Err(err) => format!("profile_tabs: {err}"),
+        });
+        status.push(match leyline {
+            Ok(()) => "profile_tabs: hooked the Leyline tab body".into(),
+            Err(err) => format!("profile_tabs: Leyline {err}"),
+        });
+    }
     #[cfg(all(windows, target_arch = "x86_64"))]
     if let Some(image) = host.as_ref() {
         status.push(components::gpui::surface_hooks::install_draw(image));
@@ -318,6 +401,9 @@ fn on_attach() {
             Ok(()) => "surface classes: native inline style resolver installed".to_owned(),
             Err(error) => format!("surface classes: native inline style resolver unavailable, {error}"),
         });
+    }
+    if let Some(image) = &host {
+        status.push(patches::blur_nsfw::install(image));
     }
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if let (Some(host), Some(Ok(_))) = (&host, &settings) {
@@ -381,6 +467,7 @@ fn on_attach() {
             timings.run(StartupStep::WindowsPatches, || {
                 log(&patches::krisp::install());
                 patches::ctrl_q::install();
+                taskbar_icon::title::install();
                 taskbar_icon::start();
             });
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -391,11 +478,10 @@ fn on_attach() {
                     }
                 });
             }
-            #[cfg(any(windows, target_os = "macos"))]
             if let Some(host) = &host {
                 timings.run(StartupStep::UsersPrepare, || api::users::prepare(host));
             }
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
             if let Some(host) = &host {
                 components::gif_picker::prepare(host);
             }
@@ -451,7 +537,6 @@ enum StartupStep {
     WindowsPatches,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     GpuiPrepare,
-    #[cfg(any(windows, target_os = "macos"))]
     UsersPrepare,
     BridgeStart,
     ReleaseTables,
@@ -476,7 +561,6 @@ impl StartupStep {
             Self::WindowsPatches => "windows_patches",
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::GpuiPrepare => "gpui::prepare",
-            #[cfg(any(windows, target_os = "macos"))]
             Self::UsersPrepare => "users::prepare",
             Self::BridgeStart => "bridge::start",
             Self::ReleaseTables => "release_tables",
@@ -594,6 +678,13 @@ fn is_crash_reporter() -> bool {
 }
 
 #[cfg(windows)]
+fn is_phoenix_runtime(path: &Path) -> bool {
+    let Some(build) = path.parent() else { return false };
+    patches::repatch::packaging::runtime_executable(build)
+        .is_ok_and(|exe| exe.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+}
+
+#[cfg(windows)]
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: *mut std::ffi::c_void, reason: u32, _reserved: *mut std::ffi::c_void) -> i32 {
     const DLL_PROCESS_DETACH: u32 = 0;
@@ -601,6 +692,9 @@ pub extern "system" fn DllMain(_module: *mut std::ffi::c_void, reason: u32, _res
     if reason == DLL_PROCESS_DETACH {
         api::datastore::flush();
     } else if reason == DLL_PROCESS_ATTACH {
+        if !std::env::current_exe().is_ok_and(|path| is_phoenix_runtime(&path)) {
+            return 1;
+        }
         if is_crash_reporter() {
             std::thread::spawn(|| log(CRASH_REPORTER_IDLE));
         } else if first_loader_in_this_process() {
@@ -634,6 +728,42 @@ fn first_loader_in_this_process() -> bool {
 
 #[cfg(all(test, windows))]
 mod tests {
+    #[test]
+    fn only_the_packaged_windows_runtime_attaches() {
+        use super::is_phoenix_runtime;
+        use crate::patches::repatch::packaging::PACKAGING;
+
+        let build = super::default_home().join("phoenix-runtime");
+        std::fs::create_dir_all(&build).unwrap();
+        let manifest = build.join(PACKAGING);
+        assert!(!is_phoenix_runtime(&build.join("Discord.exe")));
+        std::fs::write(&manifest, "invalid").unwrap();
+        assert!(!is_phoenix_runtime(&build.join("Discord.exe")));
+        for runtime in [
+            "Discord.exe",
+            "DiscordPTB.exe",
+            "DiscordCanary.exe",
+            "DiscordDevelopment.exe",
+        ] {
+            std::fs::write(
+                &manifest,
+                serde_json::json!({ "runtime_executable": runtime }).to_string(),
+            )
+            .unwrap();
+            assert!(is_phoenix_runtime(&build.join(runtime.to_ascii_lowercase())));
+            for helper in [
+                "discord_media.exe",
+                "DiscordSystemHelper.exe",
+                "DiscordHookHelper.exe",
+                "DiscordHookHelper64.exe",
+                "video-codec-probe.exe",
+                "Discord Helper (Crash Handler).exe",
+            ] {
+                assert!(!is_phoenix_runtime(&build.join(helper)), "{helper}");
+            }
+        }
+    }
+
     #[test]
     fn only_the_first_loader_in_a_process_attaches() {
         assert!(super::first_loader_in_this_process());

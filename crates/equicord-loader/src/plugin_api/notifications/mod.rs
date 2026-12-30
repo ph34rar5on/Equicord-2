@@ -72,34 +72,45 @@ fn show_queued(app: *mut c_void) {
     }
 }
 
-// A mouse leave makes GPUI update its window, which flushes, so queued work does not wait out an idle spell. Not sent
-// to a window under the cursor, whose hover it would drop.
 #[cfg(windows)]
-pub fn wake() {
+pub(crate) fn window_under_pointer() -> *mut c_void {
     #[repr(C)]
     struct Point {
         x: i32,
         y: i32,
     }
     unsafe extern "system" {
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn WindowFromPoint(point: Point) -> *mut c_void;
+    }
+    let mut cursor = Point { x: 0, y: 0 };
+    // SAFETY: GetCursorPos fills the stack Point before WindowFromPoint uses it.
+    unsafe {
+        if GetCursorPos(&mut cursor) == 0 {
+            std::ptr::null_mut()
+        } else {
+            WindowFromPoint(cursor)
+        }
+    }
+}
+
+// A mouse leave makes GPUI update its window, which flushes, so queued work does not wait out an idle spell. Not sent
+// to a window under the cursor, whose hover it would drop.
+#[cfg(windows)]
+pub fn wake() {
+    unsafe extern "system" {
         fn EnumWindows(each: extern "system" fn(*mut c_void, isize) -> i32, data: isize) -> i32;
         fn GetWindowThreadProcessId(window: *mut c_void, process: *mut u32) -> u32;
         fn IsWindowVisible(window: *mut c_void) -> i32;
         fn PostMessageW(window: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
-        fn GetCursorPos(point: *mut Point) -> i32;
-        fn WindowFromPoint(point: Point) -> *mut c_void;
     }
     const WM_MOUSELEAVE: u32 = 0x02a3;
     extern "system" fn leave(window: *mut c_void, _: isize) -> i32 {
         let mut process = 0;
-        let mut cursor = Point { x: 0, y: 0 };
         // SAFETY: EnumWindows passes a live window, the rest only fill the locals.
         unsafe {
             GetWindowThreadProcessId(window, &mut process);
-            if process == std::process::id()
-                && IsWindowVisible(window) != 0
-                && (GetCursorPos(&mut cursor) == 0 || WindowFromPoint(cursor) != window)
-            {
+            if process == std::process::id() && IsWindowVisible(window) != 0 && window_under_pointer() != window {
                 PostMessageW(window, WM_MOUSELEAVE, 0, 0);
             }
         }
@@ -121,9 +132,13 @@ pub enum AppRefusal {
     Full,
 }
 
+pub(crate) fn app_tasks_ready() -> bool {
+    TRAMPOLINE.load(Ordering::Acquire) != 0
+}
+
 // Runs task on the main thread with &mut App when effects next flush.
 pub fn on_app(task: fn(*mut c_void)) -> Result<(), AppRefusal> {
-    if TRAMPOLINE.load(Ordering::Acquire) == 0 {
+    if !app_tasks_ready() {
         return Err(AppRefusal::NotHooked);
     }
     queue_task(&mut TASKS.lock().unwrap_or_else(|err| err.into_inner()), task)?;
@@ -140,7 +155,7 @@ fn queue_task(tasks: &mut Vec<fn(*mut c_void)>, task: fn(*mut c_void)) -> Result
 }
 
 pub fn run_on_app(task: impl FnOnce(*mut c_void) + Send + 'static) -> bool {
-    if TRAMPOLINE.load(Ordering::Acquire) == 0 {
+    if !app_tasks_ready() {
         return false;
     }
     APP_TASKS
@@ -312,11 +327,17 @@ pub fn loaded_image(url: &str) -> Option<(&'static str, f32)> {
         let Some(asset) = image_asset(&url) else {
             return;
         };
+        let avatar = url.starts_with("https://cdn.discordapp.com/avatars/");
         REQUESTED
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .get_or_insert_default()
             .insert(url, Some(asset));
+        // Reaction bars cache their own view, so a workspace redraw alone
+        // leaves the fallback initials visible until the next pointer event.
+        if avatar {
+            crate::plugin_api::message_decorations::request_redraw();
+        }
         crate::components::gpui::redraw_workspace();
         let _ = crate::components::gpui::redraw_view();
     });
@@ -409,6 +430,15 @@ pub fn show_clicking(data: &Value, click: card::Click) -> Option<u64> {
         return Some(id);
     }
     let [icon, image] = [icon, image].map(|url| url.map(str::to_owned));
+    if toast.is_some() && image.is_none() {
+        card::push(card);
+        std::thread::spawn(move || {
+            if let Some((path, _)) = icon.as_deref().and_then(image_asset) {
+                card::set_toast_icon(id, path);
+            }
+        });
+        return Some(id);
+    }
     std::thread::spawn(move || {
         card::push(card::Card {
             icon: icon.as_deref().and_then(image_asset).map(|(path, _)| path),

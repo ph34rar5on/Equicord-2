@@ -549,6 +549,7 @@ fn synced_urls() -> BTreeSet<String> {
         .iter()
         .chain(&string_list(ENABLED_THEME_LINKS_KEY))
         .map(|link| link_url(link).to_owned())
+        .filter(|url| url.starts_with("https://"))
         .collect();
     let mut sheets: Vec<String> = urls.iter().filter_map(|url| cached_online_theme(url)).collect();
     sheets.extend(
@@ -593,7 +594,7 @@ pub fn sync_online_themes_async() {
                 fetched.clear();
             }
             for url in synced_urls() {
-                if !url.starts_with("https://") || !fetched.insert(url.clone()) {
+                if !fetched.insert(url.clone()) {
                     continue;
                 }
                 if let Some(bytes) = crate::api::rest::download_https(&url)
@@ -790,7 +791,7 @@ fn styles_the_page(selectors: &str) -> bool {
         .any(|s| matches!(s, "body" | "html" | ":root" | "#app-mount") || s.starts_with(".theme-") && !s.contains(' '))
 }
 
-fn rgb_to_hsla(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
+pub(crate) fn rgb_to_hsla(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let l = (max + min) * 0.5;
@@ -814,7 +815,7 @@ fn rgb_to_hsla(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
     [h, s, l, a]
 }
 
-fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
+pub(crate) fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
     if s <= 1e-6 {
         return [l, l, l];
     }
@@ -1642,6 +1643,9 @@ mod tests {
         assert!(css.find("--imported").unwrap() < css.find("--local").unwrap());
         assert!(synced_urls().contains(imported));
         assert!(!synced_urls().contains("https://example.com/off.css"));
+        settings_model::put(THEME_LINKS_KEY, json!([url, "http://example.com/plain.css", ""]));
+        assert!(synced_urls().iter().all(|url| url.starts_with("https://")));
+        settings_model::put(THEME_LINKS_KEY, json!([url]));
         assert_eq!(declared_mode("/* a */\n@light;\n.x {}"), Some("light"));
         assert_eq!(declared_mode("@lightbox {}"), None);
 

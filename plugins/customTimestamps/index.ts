@@ -1,9 +1,15 @@
+import { refreshMessageDecorations } from "@api/MessageDecorations";
+import { isPluginEnabled } from "@api/PluginManager";
 import { definePluginSettings } from "@api/Settings";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { getDebugInfo, openExternal } from "@utils/native";
+import { openExternal } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
+import { timestampFromSnowflake } from "../shared/snowflake";
+
 let previewCompact = false;
+let refreshTimer: number | undefined;
+let refreshAt = Infinity;
 
 interface TimeFormatMeta {
     key: keyof TimestampFormats;
@@ -64,19 +70,11 @@ function pad2(n: number): string {
     return String(n).padStart(2, "0");
 }
 
-function shouldFloorRelative(): boolean {
-    try {
-        return Boolean(getDebugInfo?.()?.enabledPlugins?.includes("DontRoundMyTimestamps"));
-    } catch {
-        return false;
-    }
-}
-
 function formatRelative(date: Date, now = new Date()): string {
     const ms = now.getTime() - date.getTime();
     const future = ms < 0;
     const abs = Math.abs(ms);
-    const round = shouldFloorRelative() ? Math.floor : Math.round;
+    const round = isPluginEnabled("DontRoundMyTimestamps") ? Math.floor : Math.round;
     const seconds = round(abs / 1000);
     const minutes = round(abs / 60_000);
     const hours = round(abs / 3_600_000);
@@ -129,19 +127,53 @@ function formatMomentRaw(d: Date, pattern: string): string {
     const ms = d.getMilliseconds();
     const ampm = h24 < 12 ? "AM" : "PM";
 
-    const tokenRe = /\[([^\]]*)\]|YYYY|YY|MMMM|MMM|MM|M|dddd|ddd|dd|Do|DD|D|HH|H|hh|h|kk|k|mm|m|ss|s|SSS|A|a|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|ZZ|Z|X|x/g;
+    const tokenRe = /\[([^\]]*)\]|\\?(?:YYYY|YY|GGGG|GG|WW|Wo|W|gggg|gg|ww|wo|w|Qo|Q|MMMM|MMM|MM|Mo|M|dddd|ddd|dd|do|d|e|E|DDDD|DDDo|DDD|Do|DD|D|HH|H|hh|h|kk|k|mm|m|ss|s|S{1,9}|A|a|LLLL|LLL|LL|LTS|LT|L|llll|lll|ll|l|ZZ|Z|X|x)|\\./g;
     return pattern.replace(tokenRe, (tok, escaped: string | undefined) => {
         if (escaped !== undefined) return escaped;
+        if (tok.startsWith("\\")) return tok.slice(1);
+        if (tok.startsWith("S")) return String(ms).padStart(3, "0").padEnd(tok.length, "0").slice(0, tok.length);
         switch (tok) {
             case "YYYY": return String(year);
             case "YY": return String(year).slice(-2);
+            case "gggg":
+            case "gg":
+            case "wo":
+            case "ww":
+            case "w":
+            case "GGGG":
+            case "GG":
+            case "Wo":
+            case "WW":
+            case "W": {
+                const iso = tok[0] === "G" || tok[0] === "W";
+                const offset = iso ? 4 - (dow || 7) : 6 - dow;
+                const anchor = new Date(Date.UTC(year, month, day + offset));
+                const weekYear = anchor.getUTCFullYear();
+                if (tok === "GGGG" || tok === "gggg") return String(weekYear);
+                if (tok === "GG" || tok === "gg") return String(weekYear).slice(-2);
+                const week = 1 + Math.floor((anchor.getTime() - Date.UTC(weekYear, 0, 1)) / 604_800_000);
+                return tok.endsWith("o") ? ordinal(week) : tok.length === 2 ? pad2(week) : String(week);
+            }
+            case "Qo": return ordinal(1 + Math.floor(month / 3));
+            case "Q": return String(1 + Math.floor(month / 3));
             case "MMMM": return MONTHS_FULL[month];
             case "MMM": return MONTHS_SHORT[month];
             case "MM": return pad2(month + 1);
+            case "Mo": return ordinal(month + 1);
             case "M": return String(month + 1);
             case "dddd": return DAYS_FULL[dow];
             case "ddd": return DAYS_SHORT[dow];
             case "dd": return DAYS_SHORT[dow].slice(0, 2);
+            case "do": return ordinal(dow);
+            case "d":
+            case "e": return String(dow);
+            case "E": return String(dow || 7);
+            case "DDDD":
+            case "DDDo":
+            case "DDD": {
+                const dayOfYear = 1 + (Date.UTC(year, month, day) - Date.UTC(year, 0, 1)) / 86_400_000;
+                return tok === "DDDo" ? ordinal(dayOfYear) : String(dayOfYear).padStart(tok === "DDDD" ? 3 : 1, "0");
+            }
             case "Do": return ordinal(day);
             case "DD": return pad2(day);
             case "D": return String(day);
@@ -155,7 +187,6 @@ function formatMomentRaw(d: Date, pattern: string): string {
             case "m": return String(min);
             case "ss": return pad2(sec);
             case "s": return String(sec);
-            case "SSS": return String(ms).padStart(3, "0");
             case "A": return ampm;
             case "a": return ampm.toLowerCase();
             case "LT": return `${h12}:${pad2(min)} ${ampm}`;
@@ -195,8 +226,7 @@ function formatTimestamp(date: Date, formatTemplate: string, fmts = getFormats()
         .replace("relative", () => formatRelative(date));
 }
 
-function renderTimestamp(date: Date, mode: "cozy" | "compact" | "tooltip" | "ariaLabel"): string {
-    const fmts = getFormats();
+function renderTimestamp(date: Date, mode: "cozy" | "compact" | "tooltip" | "ariaLabel", fmts = getFormats()): string {
     const template = mode === "cozy"
         ? fmts.cozyFormat
         : mode === "compact"
@@ -271,6 +301,7 @@ const settings = definePluginSettings({
             const key = action.slice(4) as keyof TimestampFormats;
             if (!(key in DEFAULT_FORMATS)) return;
             settings.store.formats = { ...settings.store.formats, [key]: value };
+            refreshMessageDecorations();
         },
     },
 });
@@ -296,7 +327,56 @@ definePlugin({
         if (action === "moment-docs") openExternal?.("https://momentjs.com/docs/#/displaying/format/");
     },
 
+    renderMessageDecoration({ message, compact }) {
+        const date = new Date(message.timestamp ?? NaN);
+        if (!Number.isFinite(date.getTime())) {
+            if (!/^\d{17,20}$/.test(message.id)) return null;
+            date.setTime(timestampFromSnowflake(message.id));
+        }
+        const formats = getFormats();
+        const mode = compact ? "compact" : "cozy";
+        const templates = [formats[`${mode}Format`], formats.tooltipFormat, formats.ariaLabelFormat];
+        const now = Date.now();
+        let next = Infinity;
+        if (templates.some(value => value.includes("[calendar]"))) {
+            next = new Date(now).setHours(24, 0, 0, 0);
+        }
+        if (refreshAt > now + 1000 && templates.some(value => value.includes("[relative]"))) {
+            const current = formatRelative(date, new Date(now));
+            let low = 1;
+            let high = 60;
+            if (formatRelative(date, new Date(now + high * 1000)) !== current) {
+                while (low < high) {
+                    const mid = (low + high) >>> 1;
+                    if (formatRelative(date, new Date(now + mid * 1000)) === current) low = mid + 1;
+                    else high = mid;
+                }
+            }
+            next = Math.min(next, now + high * 1000);
+        }
+        if (next < refreshAt) {
+            clearTimeout(refreshTimer);
+            refreshAt = next;
+            refreshTimer = setTimeout(() => {
+                refreshTimer = undefined;
+                refreshAt = Infinity;
+                refreshMessageDecorations();
+            }, next - now);
+        }
+        return {
+            type: "text",
+            text: renderTimestamp(date, mode, formats),
+            tooltip: renderTimestamp(date, "tooltip", formats),
+            ariaLabel: renderTimestamp(date, "ariaLabel", formats),
+            size: 12,
+            color: "muted",
+        };
+    },
+
     stop() {
+        clearTimeout(refreshTimer);
+        refreshTimer = undefined;
+        refreshAt = Infinity;
         previewCompact = false;
     },
 });

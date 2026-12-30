@@ -112,11 +112,14 @@ pub fn locate_alt_krisp_switch(image: &Image) -> Result<AltKrispSwitchTargets, S
 
 extern "C-unwind" fn set_noise_cancellation_detour(app: *mut c_void, source: u32, notify: u8, checked: *const u8) {
     let patch_fn = VOICE_PROC_PATCH_FN.load(Ordering::Acquire);
-    if !app.is_null() && patch_fn != 0 && settings_model::get_or("plugins.AltKrispSwitch.enabled", false) {
+    if !app.is_null()
+        && patch_fn != 0
+        && settings_model::get_or("plugins.AltKrispSwitch.enabled", false)
+        && !checked.is_null()
         // SAFETY: the switch handler passes its state as a byte on its own stack.
-        let krisp_on = unsafe { checked.read() } & 1 != 0;
-        // `[echo_cancellation=None(2), noise_suppression=Some(false)(0), noise_cancellation=Some(krisp_on), agc=None(2)]`
-        let patch: [u8; 4] = [2, 0, u8::from(krisp_on), 2];
+        && unsafe { checked.read() } == 0
+    {
+        let patch: [u8; 4] = [2, 0, 0, 2];
         // SAFETY: the patch setter is the sibling of the hooked setter that takes the app and a 4-byte patch.
         let f: extern "C-unwind" fn(*mut c_void, u32, u8, *const [u8; 4]) = unsafe { std::mem::transmute(patch_fn) };
         f(app, 0x0000_0101, 1, &patch);
@@ -158,6 +161,39 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_off_action_replaces_the_native_switch() {
+        extern "C-unwind" fn native(app: *mut c_void, source: u32, notify: u8, checked: *const u8) {
+            assert_eq!((source, notify), (7, 1));
+            // SAFETY: the test passes its output buffer and a live switch byte.
+            unsafe { app.cast::<u8>().write(checked.read()) };
+        }
+
+        extern "C-unwind" fn patch(app: *mut c_void, _: u32, _: u8, settings: *const [u8; 4]) {
+            // SAFETY: both the test buffer and the detour's patch hold four bytes.
+            unsafe { app.cast::<[u8; 4]>().write(settings.read()) };
+        }
+
+        let _home = settings_model::tests::Home::new("alt-krisp-switch");
+        let key = "plugins.AltKrispSwitch.enabled";
+        SET_NC_TRAMP.store(native as *const () as usize, Ordering::Release);
+        VOICE_PROC_PATCH_FN.store(patch as *const () as usize, Ordering::Release);
+        for (enabled, checked, expected) in [
+            (true, 1, [1, 9, 9, 9]),
+            (true, 0, [2, 0, 0, 2]),
+            (false, 0, [0, 9, 9, 9]),
+            (false, 1, [1, 9, 9, 9]),
+        ] {
+            settings_model::set(key, enabled);
+            let mut output = [9u8; 4];
+            set_noise_cancellation_detour(output.as_mut_ptr().cast(), 7, 1, &checked);
+            assert_eq!(output, expected);
+        }
+        settings_model::remove(key);
+        SET_NC_TRAMP.store(0, Ordering::Release);
+        VOICE_PROC_PATCH_FN.store(0, Ordering::Release);
+    }
 
     #[test]
     fn locates_the_switch_setter_and_the_patch_setter() {

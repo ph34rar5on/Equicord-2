@@ -7,7 +7,6 @@ import definePlugin from "@utils/types";
 
 interface DraftEntry {
     channelId: string;
-    guildId?: string;
     name: string;
     location: string;
     content: string;
@@ -18,6 +17,7 @@ interface DraftEntry {
 let removeBtn: (() => void) | undefined;
 let modal: Equicord.CustomModalHandle | undefined;
 let search = "";
+let account: string | undefined;
 
 function getChannelDetails(channel: any, channelId: string) {
     if (!channel) {
@@ -42,12 +42,13 @@ function getChannelDetails(channel: any, channelId: string) {
 }
 
 function getDrafts(): DraftEntry[] {
+    if (!UserStore.getCurrentUser()?.id) return [];
     const drafts: DraftEntry[] = [];
     for (const { channelId, draft, timestamp } of DraftStore.getDrafts()) {
         if (!draft.trim()) continue;
         const channel = ChannelStore.getChannel(channelId);
         const { name, location } = getChannelDetails(channel, channelId);
-        drafts.push({ channelId, guildId: channel?.guild_id, name, location, content: draft, timestamp, available: !!channel });
+        drafts.push({ channelId, name, location, content: draft, timestamp, available: !!channel });
     }
 
     return drafts.sort((a, b) => b.timestamp - a.timestamp || a.channelId.localeCompare(b.channelId));
@@ -90,10 +91,10 @@ function buildBody(): Equicord.UiNode {
                                     children: [
                                         { type: "text", text: draft.name, weight: 600 },
                                         { type: "text", text: draft.location, size: 12, color: "muted" },
-                                        { type: "text", text: draft.content.length > 500 ? draft.content.slice(0, 500) + "…" : draft.content },
+                                        { type: "text", text: draft.content.length > 500 ? draft.content.slice(0, 500).replace(/[\uD800-\uDBFF]$/, "") + "…" : draft.content },
                                     ],
                                 },
-                                { type: "button", id: `draft-jump-${draft.channelId}`, label: "Jump", size: "small", disabled: !draft.available, action: `jump:${draft.channelId}:${draft.guildId ?? ""}` },
+                                { type: "button", id: `draft-jump-${draft.channelId}`, label: "Jump", size: "small", disabled: !draft.available, action: `jump:${draft.channelId}` },
                             ],
                         }],
                     })),
@@ -103,8 +104,18 @@ function buildBody(): Equicord.UiNode {
     };
 }
 
+function refreshDrafts() {
+    if (!modal) return;
+    if (account !== UserStore.getCurrentUser()?.id) {
+        modal.close();
+        return;
+    }
+    modal.update({ body: buildBody() });
+}
+
 function openDraftNavigator() {
     modal?.close();
+    account = UserStore.getCurrentUser()?.id;
     search = "";
     modal = openModal({
         title: "Draft Navigator",
@@ -112,13 +123,15 @@ function openDraftNavigator() {
         body: buildBody(),
         footer: [{ id: "draft-close", label: "Close", variant: "secondary", action: "close" }],
         onAction(action, value) {
-            if (action === "close") {
+            if (action === "close" || account !== UserStore.getCurrentUser()?.id) {
                 modal?.close();
                 return;
             }
             if (action.startsWith("jump:")) {
-                const [, channelId, guildId] = action.split(":");
-                openChannel?.(channelId, guildId || null);
+                const [, channelId] = action.split(":");
+                const channel = ChannelStore.getChannel(channelId);
+                if (!channel) return refreshDrafts();
+                openChannel?.(channelId, channel.guild_id || null);
                 modal?.close();
                 return;
             }
@@ -164,8 +177,18 @@ definePlugin({
     },
 
     gateway: {
-        "equicord:draft-change"() {
-            modal?.update({ body: buildBody() });
-        },
+        "equicord:draft-change": refreshDrafts,
+        READY: refreshDrafts,
+        READY_SUPPLEMENTAL: refreshDrafts,
+        USER_UPDATE: refreshDrafts,
+        GUILD_CREATE: refreshDrafts,
+        GUILD_UPDATE: refreshDrafts,
+        GUILD_DELETE: refreshDrafts,
+        CHANNEL_CREATE: refreshDrafts,
+        CHANNEL_UPDATE: refreshDrafts,
+        CHANNEL_DELETE: refreshDrafts,
+        THREAD_CREATE: refreshDrafts,
+        THREAD_UPDATE: refreshDrafts,
+        THREAD_DELETE: refreshDrafts,
     },
 });

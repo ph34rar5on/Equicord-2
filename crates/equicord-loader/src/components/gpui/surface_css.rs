@@ -4,8 +4,8 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use cssparser::{
-    AtRuleParser, DeclarationParser, ParseError, Parser, ParserInput, ParserState, QualifiedRuleParser,
-    RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token, parse_important,
+    AtRuleParser, DeclarationParser, ParseError, Parser, ParserState, QualifiedRuleParser, RuleBodyItemParser,
+    RuleBodyParser, StyleSheetParser, Token, parse_important,
 };
 
 use super::surface_style::{self as style, PropertyValue, SurfaceStyle};
@@ -32,6 +32,8 @@ static HAS_TRANSFORM_TRANSITION: AtomicBool = AtomicBool::new(false);
 static TRANSLATION_HOVER: AtomicBool = AtomicBool::new(false);
 static VARIABLES_HOVER: AtomicBool = AtomicBool::new(false);
 static STYLES_IDS: AtomicBool = AtomicBool::new(false);
+static MESSAGE_ATTRIBUTES: AtomicBool = AtomicBool::new(false);
+static MESSAGE_AVATARS: AtomicBool = AtomicBool::new(false);
 static HAS_COMPONENTS: AtomicBool = AtomicBool::new(false);
 static ACTIVE_PARTS: AtomicU16 = AtomicU16::new(0);
 static HAS_PICTURES: AtomicBool = AtomicBool::new(false);
@@ -56,6 +58,53 @@ struct Element {
     last_child_hover: bool,
     pointer_events: Option<bool>,
     own: bool,
+}
+
+// Stateful Divs can resolve again during paint without their layout ancestors.
+// Keep explicitly hidden, non-interactive elements scoped to this Window draw.
+thread_local! {
+    static HIDDEN: RefCell<Option<std::collections::BTreeSet<usize>>> = const { RefCell::new(None) };
+}
+
+pub(super) struct VisibilityScope(Option<std::collections::BTreeSet<usize>>);
+
+impl Drop for VisibilityScope {
+    fn drop(&mut self) {
+        HIDDEN.set(self.0.take());
+    }
+}
+
+pub(super) fn begin_visibility() -> VisibilityScope {
+    VisibilityScope(HIDDEN.replace(Some(Default::default())))
+}
+
+fn hidden_in_draw(identity: usize, hidden: bool) -> bool {
+    HIDDEN.with_borrow_mut(|current| {
+        let Some(ids) = current else { return false };
+        if hidden {
+            ids.insert(identity);
+        }
+        ids.contains(&identity)
+    })
+}
+
+#[test]
+fn hidden_elements_are_local_to_one_draw() {
+    {
+        let _outer = begin_visibility();
+        assert!(hidden_in_draw(42, true));
+        assert!(!hidden_in_draw(43, false));
+        {
+            let _nested = begin_visibility();
+            assert!(!hidden_in_draw(42, false));
+            assert!(hidden_in_draw(43, true));
+        }
+        assert!(hidden_in_draw(42, false));
+        assert!(!hidden_in_draw(43, false));
+    }
+    assert!(!hidden_in_draw(42, false));
+    let _next = begin_visibility();
+    assert!(!hidden_in_draw(42, false));
 }
 
 pub(super) struct ElementScope(Option<usize>);
@@ -174,6 +223,7 @@ impl Part {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct State {
+    pub(super) native_key: Option<u64>,
     pub(super) part: Part,
     pub(super) component: bool,
     pub(super) position: Option<(usize, usize)>,
@@ -226,8 +276,10 @@ pub(super) fn enter(
     if ANCESTORS.with_borrow(|ancestors| ancestors.last().is_some_and(|last| last.identity == identity)) {
         return ElementScope(None);
     }
-    let (attributes, inline) = crate::plugin_api::surface_classes::visit_style(id, |attributes, styles| {
-        (attributes, inline_variables(styles))
+    let (attributes, inline) = crate::plugin_api::surface_classes::visit_style(id, |mut attributes, styles| {
+        let mut inline = inline_variables(styles);
+        apply_message_theme(identity, &mut attributes, &mut inline);
+        (attributes, inline)
     });
     let depth = ANCESTORS.with_borrow_mut(|ancestors| {
         let depth = ancestors.len();
@@ -291,10 +343,7 @@ struct Attribute {
 }
 
 impl Attribute {
-    fn matches(&self, props: &BTreeMap<String, String>) -> bool {
-        let Some(actual) = props.get(&self.name) else {
-            return false;
-        };
+    fn matches(&self, actual: &str) -> bool {
         let compare = |expected: &str, compare: fn(&str, &str) -> bool| {
             if self.ignore_case {
                 compare(&actual.to_ascii_lowercase(), &expected.to_ascii_lowercase())
@@ -387,12 +436,10 @@ impl Compound {
                     .try_fold(text, |tail, part| tail.split_once(part).map(|(_, rest)| rest))
                     .is_some()
             })
-        }) && self.attributes.iter().all(|attribute| {
-            if attribute.name == "id" {
-                !id.is_empty()
-            } else {
-                attribute.matches(attributes)
-            }
+        }) && self.attributes.iter().all(|attribute| match attribute.name.as_str() {
+            "id" => !id.is_empty(),
+            "data-native-key" => state.native_key.is_some_and(|key| attribute.matches(&key.to_string())),
+            name => attributes.get(name).is_some_and(|value| attribute.matches(value)),
         }) && self.pseudos.iter().all(|pseudo| match pseudo {
             Pseudo::Child { reverse, index } => state.position.is_some_and(|(start, end)| {
                 let n = if *reverse { end } else { start };
@@ -421,7 +468,9 @@ impl Compound {
     }
 
     fn has_data(&self) -> bool {
-        self.attributes.iter().any(|attr| attr.name != "id")
+        self.attributes
+            .iter()
+            .any(|attr| !matches!(attr.name.as_str(), "id" | "data-native-key"))
             || self
                 .pseudos
                 .iter()
@@ -431,7 +480,10 @@ impl Compound {
     fn targets_native(&self) -> bool {
         // No native element has the id of the web client's root.
         self.div
-            || self.attributes.iter().any(|attr| attr.name == "id")
+            || self
+                .attributes
+                .iter()
+                .any(|attr| matches!(attr.name.as_str(), "id" | "data-native-key"))
             || self.id.as_deref().is_some_and(|id| id != "app-mount")
             || self.pseudos.iter().any(|pseudo| {
                 matches!(pseudo, Pseudo::Is(branches) | Pseudo::Where(branches)
@@ -565,6 +617,76 @@ impl Rule {
 
 type Variables = BTreeMap<String, String>;
 
+#[derive(Clone, Default)]
+pub(crate) struct MessageTheme {
+    attributes: Variables,
+    inline: Variables,
+}
+
+impl MessageTheme {
+    pub(crate) fn for_row(channel: u64, message: u64) -> Option<Self> {
+        if !MESSAGE_ATTRIBUTES.load(Ordering::Acquire)
+            || !super::surface_refs::drawing()
+            || !crate::api::settings_model::get_or("plugins.ThemeAttributes.enabled", false)
+        {
+            return None;
+        }
+        let (author, own) = crate::api::state::message_author_details(channel, message)?;
+        let id = author["id"].as_str()?.parse::<u64>().ok()?;
+        let mut theme = Self::default();
+        theme.attributes.insert("data-author-id".into(), id.to_string());
+        theme.attributes.insert("data-is-self".into(), own.to_string());
+        if let Some(name) = author["username"].as_str() {
+            theme.attributes.insert("data-author-username".into(), name.to_owned());
+        }
+        if MESSAGE_AVATARS.load(Ordering::Acquire) {
+            let path = match author["avatar"].as_str() {
+                Some(hash) if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+                    let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+                    format!("avatars/{id}/{hash}.{ext}")
+                }
+                _ => {
+                    let index = author["discriminator"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|n| *n > 0)
+                        .map_or((id >> 22) % 6, |n| n % 5);
+                    format!("embed/avatars/{index}.png")
+                }
+            };
+            for size in [128, 256, 512, 1024, 2048, 4096] {
+                theme.inline.insert(
+                    format!("--avatar-url-{size}"),
+                    format!(r#"url("https://cdn.discordapp.com/{path}?size={size}")"#),
+                );
+            }
+        }
+        Some(theme)
+    }
+
+    pub(crate) fn attach(self, div: &super::Div) {
+        let Some(&(_, offset)) = super::OVERLAY.get() else {
+            return;
+        };
+        let Some(bytes) = div.0.get(offset..).and_then(|bytes| bytes.first_chunk()) else {
+            return;
+        };
+        let identity = usize::from_ne_bytes(*bytes);
+        if identity != 0 {
+            super::surface_refs::register_message(identity, self);
+        }
+    }
+}
+
+fn apply_message_theme(identity: usize, attributes: &mut Variables, inline: &mut Variables) {
+    if MESSAGE_ATTRIBUTES.load(Ordering::Acquire)
+        && let Some(theme) = super::surface_refs::message_theme(identity)
+    {
+        attributes.extend(theme.attributes);
+        inline.extend(theme.inline);
+    }
+}
+
 #[derive(Default)]
 struct Stylesheet {
     rules: Vec<Rule>,
@@ -605,15 +727,15 @@ impl Css {
         }
     }
 
-    fn nested<'i>(&mut self, input: &mut Parser<'i, '_>) -> Result<(), ParseError<'i, ()>> {
+    fn nested<'i>(&mut self, input: &mut Parser<'i>) -> Result<(), ParseError<()>> {
         if self.depth >= MAX_SELECTOR_DEPTH {
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::custom(()));
         }
         self.depth += 1;
         let mut rules = RuleBodyParser::new(input, self);
         while let Some(item) = rules.next() {
-            if let Err((error, text)) = item {
-                rules.parser.issue(error.location.line, text);
+            if let Err((_, text, location)) = item {
+                rules.parser.issue(location.line, text);
             }
         }
         self.depth -= 1;
@@ -628,11 +750,11 @@ impl<'i> DeclarationParser<'i> for Css {
     fn parse_value<'t>(
         &mut self,
         name: cssparser::CowRcStr<'i>,
-        input: &mut Parser<'i, 't>,
+        input: &mut Parser<'i>,
         start: &ParserState,
-    ) -> Result<(), ParseError<'i, ()>> {
+    ) -> Result<(), ParseError<()>> {
         if !name.starts_with("--") {
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::custom(()));
         }
         let declaration = Declarations.parse_value(name, input, start)?;
         self.rules.push((vec![RuleSelector::Root], vec![declaration]));
@@ -659,10 +781,10 @@ impl<'i> AtRuleParser<'i> for Css {
     fn parse_prelude<'t>(
         &mut self,
         name: cssparser::CowRcStr<'i>,
-        input: &mut Parser<'i, 't>,
-    ) -> Result<(), ParseError<'i, ()>> {
+        input: &mut Parser<'i>,
+    ) -> Result<(), ParseError<()>> {
         if !name.eq_ignore_ascii_case("media") {
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::custom(()));
         }
         input.expect_parenthesis_block()?;
         input.parse_nested_block(|condition| {
@@ -670,7 +792,7 @@ impl<'i> AtRuleParser<'i> for Css {
             condition.expect_colon()?;
             if self.issues.is_some() {
                 if !matches!(condition.expect_ident()?.as_ref(), "light" | "dark") {
-                    return Err(condition.new_custom_error(()));
+                    return Err(ParseError::custom(()));
                 }
             } else {
                 condition.expect_ident_matching(if self.light { "light" } else { "dark" })?;
@@ -681,17 +803,12 @@ impl<'i> AtRuleParser<'i> for Css {
         Ok(())
     }
 
-    fn parse_block<'t>(
-        &mut self,
-        _: (),
-        _: &ParserState,
-        input: &mut Parser<'i, 't>,
-    ) -> Result<(), ParseError<'i, ()>> {
+    fn parse_block<'t>(&mut self, _: (), _: &ParserState, input: &mut Parser<'i>) -> Result<(), ParseError<()>> {
         self.nested(input)
     }
 }
 
-fn selector<'i>(input: &mut Parser<'i, '_>) -> Result<Selector, ParseError<'i, ()>> {
+fn selector<'i>(input: &mut Parser<'i>) -> Result<Selector, ParseError<()>> {
     input.skip_whitespace();
     let mut node = compound(input, 0)?;
     let mut ancestors = Vec::new();
@@ -706,7 +823,7 @@ fn selector<'i>(input: &mut Parser<'i, '_>) -> Result<Selector, ParseError<'i, (
             break;
         }
         if node.part != Part::Container || ancestors.len() == MAX_SELECTOR_DEPTH {
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::custom(()));
         }
         let relation = if input.try_parse(|parser| parser.expect_delim('>')).is_ok() {
             input.skip_whitespace();
@@ -714,7 +831,7 @@ fn selector<'i>(input: &mut Parser<'i, '_>) -> Result<Selector, ParseError<'i, (
         } else if spaced {
             Relation::Descendant
         } else {
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::custom(()));
         };
         ancestors.push((node, relation));
         node = compound(input, 0)?;
@@ -727,7 +844,7 @@ fn selector<'i>(input: &mut Parser<'i, '_>) -> Result<Selector, ParseError<'i, (
     }
 
     if node.component.is_some() || (!has_data && !native && !matches!(node.part, Part::Svg | Part::Node)) {
-        return Err(input.new_custom_error(()));
+        return Err(ParseError::custom(()));
     }
     Ok(Selector {
         target: node,
@@ -737,9 +854,9 @@ fn selector<'i>(input: &mut Parser<'i, '_>) -> Result<Selector, ParseError<'i, (
     })
 }
 
-fn compound<'i>(input: &mut Parser<'i, '_>, depth: usize) -> Result<Compound, ParseError<'i, ()>> {
+fn compound<'i>(input: &mut Parser<'i>, depth: usize) -> Result<Compound, ParseError<()>> {
     if depth == MAX_PSEUDO_DEPTH {
-        return Err(input.new_custom_error(()));
+        return Err(ParseError::custom(()));
     }
     let start = input.position();
     let mut node = Compound {
@@ -774,7 +891,7 @@ fn compound<'i>(input: &mut Parser<'i, '_>, depth: usize) -> Result<Compound, Pa
             .next()
             .is_none_or(|part| !part.starts_with(char::is_uppercase))
         {
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::custom(()));
         }
         node.component = Some(name);
         return Ok(node);
@@ -803,7 +920,7 @@ fn compound<'i>(input: &mut Parser<'i, '_>, depth: usize) -> Result<Compound, Pa
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                 {
-                    return Err(input.new_custom_error(()));
+                    return Err(ParseError::custom(()));
                 }
                 node.id.get_or_insert_default().push_str(part);
             }
@@ -818,7 +935,7 @@ fn compound<'i>(input: &mut Parser<'i, '_>, depth: usize) -> Result<Compound, Pa
                             Token::Ident(name) if name.eq_ignore_ascii_case("image") => Part::Image,
                             Token::Ident(name) if name.eq_ignore_ascii_case("before") => Part::Before,
                             Token::Ident(name) if name.eq_ignore_ascii_case("after") => Part::After,
-                            _ => return Err(input.new_custom_error(())),
+                            _ => return Err(ParseError::custom(())),
                         };
                         break;
                     }
@@ -838,14 +955,14 @@ fn compound<'i>(input: &mut Parser<'i, '_>, depth: usize) -> Result<Compound, Pa
                                 Token::Number { int_value: Some(n), .. } if *n > 0 => Index::Number(*n as usize),
                                 Token::Ident(name) if name.eq_ignore_ascii_case("odd") => Index::Odd,
                                 Token::Ident(name) if name.eq_ignore_ascii_case("even") => Index::Even,
-                                _ => return Err(input.new_custom_error(())),
+                                _ => return Err(ParseError::custom(())),
                             };
                             return Ok(Pseudo::Child {
                                 reverse: name.eq_ignore_ascii_case("nth-last-child"),
                                 index,
                             });
                         }
-                        let parse_branch = |input: &mut Parser<'i, '_>| {
+                        let parse_branch = |input: &mut Parser<'i>| {
                             input.skip_whitespace();
                             compound(input, depth + 1)
                         };
@@ -858,10 +975,10 @@ fn compound<'i>(input: &mut Parser<'i, '_>, depth: usize) -> Result<Compound, Pa
                         } else if name.eq_ignore_ascii_case("where") {
                             Ok(Pseudo::Where(branches))
                         } else {
-                            Err(input.new_custom_error(()))
+                            Err(ParseError::custom(()))
                         }
                     })?,
-                    _ => return Err(input.new_custom_error(())),
+                    _ => return Err(ParseError::custom(())),
                 };
                 node.pseudos.push(pseudo);
             }
@@ -872,15 +989,15 @@ fn compound<'i>(input: &mut Parser<'i, '_>, depth: usize) -> Result<Compound, Pa
         }
     }
     if input.position() == start {
-        return Err(input.new_custom_error(()));
+        return Err(ParseError::custom(()));
     }
     Ok(node)
 }
 
-fn attribute<'i>(input: &mut Parser<'i, '_>) -> Result<Attribute, ParseError<'i, ()>> {
+fn attribute<'i>(input: &mut Parser<'i>) -> Result<Attribute, ParseError<()>> {
     let name = input.expect_ident_cloned()?.to_string();
     if !(name.starts_with("data-") || name == "id" && input.is_exhausted()) {
-        return Err(input.new_custom_error(()));
+        return Err(ParseError::custom(()));
     }
     if input.is_exhausted() {
         return Ok(Attribute {
@@ -898,7 +1015,7 @@ fn attribute<'i>(input: &mut Parser<'i, '_>) -> Result<Attribute, ParseError<'i,
         Token::PrefixMatch => AttributeValue::Prefix(text),
         Token::SuffixMatch => AttributeValue::Suffix(text),
         Token::SubstringMatch => AttributeValue::Contains(text),
-        _ => return Err(input.new_custom_error(())),
+        _ => return Err(ParseError::custom(())),
     };
     let ignore_case = input.try_parse(|input| input.expect_ident_matching("i")).is_ok();
     if !ignore_case {
@@ -916,7 +1033,7 @@ impl<'i> QualifiedRuleParser<'i> for Css {
     type QualifiedRule = ();
     type Error = ();
 
-    fn parse_prelude<'t>(&mut self, input: &mut Parser<'i, 't>) -> Result<Self::Prelude, ParseError<'i, ()>> {
+    fn parse_prelude<'t>(&mut self, input: &mut Parser<'i>) -> Result<Self::Prelude, ParseError<()>> {
         Ok(input.parse_comma_separated_ignoring_errors(|input| {
             if input
                 .try_parse(|input| {
@@ -933,7 +1050,7 @@ impl<'i> QualifiedRuleParser<'i> for Css {
                 return match name.as_ref() {
                     "theme-light" => Ok(RuleSelector::Mode(true)),
                     "theme-dark" => Ok(RuleSelector::Mode(false)),
-                    _ => Err(input.new_custom_error(())),
+                    _ => Err(ParseError::custom(())),
                 };
             }
             if input
@@ -958,10 +1075,10 @@ impl<'i> QualifiedRuleParser<'i> for Css {
         &mut self,
         selectors: Vec<RuleSelector>,
         _: &ParserState,
-        input: &mut Parser<'i, 't>,
-    ) -> Result<Self::QualifiedRule, ParseError<'i, ()>> {
+        input: &mut Parser<'i>,
+    ) -> Result<Self::QualifiedRule, ParseError<()>> {
         if selectors.is_empty() {
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::custom(()));
         }
         if selectors.iter().all(|selector| matches!(selector, RuleSelector::Root))
             || selectors
@@ -974,7 +1091,7 @@ impl<'i> QualifiedRuleParser<'i> for Css {
         for result in RuleBodyParser::new(input, &mut Declarations) {
             match result {
                 Ok(value) => declarations.push(value),
-                Err((error, text)) => self.issue(error.location.line, text),
+                Err((_, text, location)) => self.issue(location.line, text),
             }
         }
         self.rules.push((selectors, declarations));
@@ -1001,9 +1118,9 @@ impl<'i> DeclarationParser<'i> for Declarations {
     fn parse_value<'t>(
         &mut self,
         name: cssparser::CowRcStr<'i>,
-        input: &mut Parser<'i, 't>,
+        input: &mut Parser<'i>,
         _: &ParserState,
-    ) -> Result<Declaration, ParseError<'i, ()>> {
+    ) -> Result<Declaration, ParseError<()>> {
         let start = input.position();
         let (end, important) = loop {
             let end = input.position();
@@ -1030,7 +1147,7 @@ impl<'i> DeclarationParser<'i> for Declarations {
         } else {
             let property = style::css_property(&name.to_ascii_lowercase());
             let value = DeclarationValue::Property(
-                PropertyValue::parse(&property, text).ok_or_else(|| input.new_custom_error(()))?,
+                PropertyValue::parse(&property, text).ok_or_else(|| ParseError::custom(()))?,
             );
             (property, value)
         };
@@ -1057,8 +1174,7 @@ fn compile(css: &str) -> Stylesheet {
 }
 
 pub(crate) fn diagnostics(css: &str) -> Vec<(u32, String)> {
-    let mut input = ParserInput::new(css);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(css);
     let mut body = Css {
         light: false,
         issues: Some(Vec::new()),
@@ -1067,10 +1183,10 @@ pub(crate) fn diagnostics(css: &str) -> Vec<(u32, String)> {
     };
     let mut errors = Vec::new();
     for result in StyleSheetParser::new(&mut parser, &mut body) {
-        if let Err((error, text)) = result
+        if let Err((_, text, location)) = result
             && errors.len() < 100
         {
-            errors.push((error.location.line, text));
+            errors.push((location.line, text));
         }
     }
     for (line, text) in errors {
@@ -1082,8 +1198,7 @@ pub(crate) fn diagnostics(css: &str) -> Vec<(u32, String)> {
 }
 
 fn compile_mode(css: &str, light: bool) -> Stylesheet {
-    let mut input = ParserInput::new(css);
-    let mut tokens = Parser::new(&mut input);
+    let mut tokens = Parser::new(css);
     let mut body = Css {
         light,
         issues: None,
@@ -1294,7 +1409,16 @@ pub(crate) fn refresh(revision: u64) {
             parts |= Part::Text.bit();
         }
     }
+    let message_avatars = css
+        .split("var(")
+        .skip(1)
+        .any(|value| value.trim_start().starts_with("--avatar-url-"));
+    let message_attributes = message_avatars
+        || ["data-author-id", "data-author-username", "data-is-self"]
+            .iter()
+            .any(|name| css.contains(name));
     let needs_ancestry = parts != 0
+        || message_avatars
         || needs_position
         || scoped_variables
         || hover_requires_attributes
@@ -1323,7 +1447,7 @@ pub(crate) fn refresh(revision: u64) {
         ),
         _ => false,
     });
-    let styles_ids = sheet.styles_ids;
+    let styles_ids = sheet.styles_ids || message_attributes;
     let variables_hover = sheet.variables.iter().any(hovers);
     let translation_hover = sheet.rules.iter().filter(|rule| hovers(rule)).any(|rule| {
         rule.declarations.iter().any(|declaration| {
@@ -1346,6 +1470,8 @@ pub(crate) fn refresh(revision: u64) {
     HAS_COMPONENTS.store(components, Ordering::Release);
     ACTIVE_PARTS.store(parts, Ordering::Release);
     HAS_PICTURES.store(has_pictures, Ordering::Release);
+    MESSAGE_AVATARS.store(message_avatars, Ordering::Release);
+    MESSAGE_ATTRIBUTES.store(message_attributes, Ordering::Release);
     STYLES_IDS.store(styles_ids, Ordering::Release);
     if was_active || styles_ids {
         crate::plugin_api::surface_classes::redraw();
@@ -1405,6 +1531,28 @@ fn apply_cascade(
         }
     }
     sheet.matching_rules(target, true, resolve);
+}
+
+#[cfg(test)]
+pub(crate) fn hidden_by_sheet(css: &str) -> impl Fn(&str) -> bool {
+    let sheet = compile(css);
+    move |id| {
+        let vars = Variables::new();
+        let target = StyleMatch {
+            id,
+            attributes: &vars,
+            inline: &vars,
+            state: State::default(),
+            ancestors: &[],
+        };
+        let mut hidden = false;
+        apply_cascade(&sheet, &target, &[], |name, value| {
+            if name == "display" {
+                hidden = matches!(value, style::Value::Enum(3));
+            }
+        });
+        hidden
+    }
 }
 
 #[cfg(test)]
@@ -1488,6 +1636,10 @@ pub(super) unsafe fn placement(
     let mut fixed = false;
     let mut insets = FixedInsets::default();
     let mut fill = None;
+    let state = State {
+        native_key: key,
+        ..state
+    };
     apply(identity, id, state, |property, value| match value {
         style::Value::Transform(value) => transform = Some(value),
         style::Value::TransformOrigin(value) => origin = Some(value),
@@ -1701,8 +1853,9 @@ fn apply_style(identity: usize, id: &str, state: State, absolute: bool, mut appl
         return;
     }
     crate::plugin_api::surface_classes::visit_style(id, |attributes, styles| {
-        let inline = inline_variables(styles);
+        let mut inline = inline_variables(styles);
         let mut attributes = attributes;
+        apply_message_theme(identity, &mut attributes, &mut inline);
         // Mana renders a hover target and its visible content as adjacent siblings.
         if id == "el"
             && ANCESTORS.with_borrow(|path| {
@@ -1751,6 +1904,17 @@ fn apply_style(identity: usize, id: &str, state: State, absolute: bool, mut appl
                     }
                 }
             }
+            if attributes.contains_key("data-vc-collapsible-ui-enabled")
+                && matches!(
+                    id,
+                    "rail-nav" | "sidebar-nav" | "side-panel-members" | "channel-header" | "app-title"
+                )
+                && super::surface_hooks::uses_native_collapse_hover()
+                && !attributes.contains_key("data-vc-collapsible-ui-panel-focus")
+                && !account_reopens_sidebar(&attributes)
+            {
+                attributes.remove("data-vc-collapsible-ui-interaction-expanded");
+            }
             if id == "rail-nav"
                 && attributes.contains_key("data-vc-collapsible-ui-guild-bar")
                 && (super::surface_refs::guild_menu_pinned()
@@ -1762,7 +1926,7 @@ fn apply_style(identity: usize, id: &str, state: State, absolute: bool, mut appl
                 && attributes.contains_key("data-vc-collapsible-ui-channel-list")
                 && attributes.contains_key("data-vc-collapsible-ui-native-layout")
             {
-                if attributes.contains_key("data-vc-collapsible-ui-sidebar-focus")
+                if attributes.contains_key("data-vc-collapsible-ui-panel-focus")
                     || account_reopens_sidebar(&attributes)
                     || super::surface_refs::channel_popup_pinned()
                     || super::surface_hooks::collapse_reveal_hovered("sidebar")
@@ -1787,7 +1951,24 @@ fn apply_style(identity: usize, id: &str, state: State, absolute: bool, mut appl
             {
                 attributes.insert("data-vc-collapsible-ui-interaction-expanded".into(), String::new());
             }
+            if id == super::surface_layers::COLLAPSED_INDICATOR {
+                let account = crate::plugin_api::surface_classes::data("userArea");
+                if account.contains_key("data-vc-collapsible-ui-user-area")
+                    && !account.contains_key("data-vc-collapsible-ui-interaction-expanded")
+                    && super::surface_hooks::account_reveal().is_none()
+                    && !super::surface_hooks::collapse_reveal_hovered("userArea")
+                    && !super::surface_refs::account_popup_pinned()
+                    && let Some([left, width]) = super::surface_hooks::account_indicator()
+                {
+                    attributes.insert("data-vc-collapsible-ui-indicator-visible".into(), String::new());
+                    inline.insert("--vc-cui-indicator-left".into(), format!("{left}px"));
+                    inline.insert("--vc-cui-indicator-width".into(), format!("{width}px"));
+                }
+            }
             if id == "account-row" && attributes.contains_key("data-vc-collapsible-ui-user-area") {
+                if super::surface_layers::uses_indicator_child() {
+                    attributes.insert("data-vc-collapsible-ui-indicator-child".into(), String::new());
+                }
                 if let Some([_, width]) = super::surface_hooks::account_indicator() {
                     attributes.insert("data-vc-collapsible-ui-native-indicator".into(), String::new());
                     inline.insert("--vc-cui-indicator-width".into(), format!("{width}px"));
@@ -1798,6 +1979,7 @@ fn apply_style(identity: usize, id: &str, state: State, absolute: bool, mut appl
                     attributes.insert("data-vc-collapsible-ui-account-reveal".into(), String::new());
                 }
                 if (attributes.contains_key("data-vc-collapsible-ui-account-reveal")
+                    || super::surface_hooks::collapse_reveal_hovered("userArea")
                     || super::surface_hooks::account_reveal().is_some())
                     && super::surface_layers::account_foreground_available()
                 {
@@ -1942,7 +2124,12 @@ pub(super) unsafe fn apply_native(
     let absolute = fields
         .position
         .is_some_and(|offset| unsafe { out.add(offset).read() == 1 });
+    let mut visibility = None;
     let mut original_fill = None;
+    let state = State {
+        native_key: key,
+        ..state
+    };
     apply_style(identity, id, state, absolute, |property, value| {
         if let style::Value::Color(mut color) = value
             && matches!(property, "background" | "background-tint")
@@ -1957,6 +2144,11 @@ pub(super) unsafe fn apply_native(
             }
             unsafe { style::apply(out, fields, "background", style::Value::Color(color)) };
             return;
+        }
+        if property == "visibility"
+            && let style::Value::Enum(value) = value
+        {
+            visibility = Some(value);
         }
         if property == "position" {
             fixed = matches!(value, style::Value::Fixed);
@@ -1989,6 +2181,14 @@ pub(super) unsafe fn apply_native(
         unsafe { super::surface_grid::remember(identity, out, grid) };
     }
     if needs_pointer_events() {
+        if hidden_in_draw(identity, visibility == Some(1) && pointer_events == Some(false)) && visibility.is_none() {
+            // SAFETY: the resolver initialized this Style. The visibility field is optional.
+            unsafe {
+                style::apply(out, fields, "visibility", style::Value::Enum(1));
+                style::apply(out, fields, "opacity", style::Value::Scalar(1, 0.0));
+            }
+            pointer_events.get_or_insert(false);
+        }
         ANCESTORS.with_borrow_mut(|path| {
             if let Some(element) = path.iter_mut().rfind(|element| element.identity == identity) {
                 element.pointer_events = pointer_events;
@@ -2048,6 +2248,86 @@ fn surface_fixed_insets_use_viewport_edges_and_keep_auto_axes() {
         Some(style::Length::Fraction(0.5)),
     ]);
     assert_eq!(bottom_left.offset(viewport, bounds), [180.0, 185.0]);
+}
+
+#[test]
+fn theme_attributes_follow_the_message_author_for_one_frame() {
+    use super::surface_refs;
+    use crate::api::{settings_model, state, styles};
+
+    let key = "plugins.ThemeAttributes.enabled";
+    let previous = settings_model::value(key);
+    state::reset();
+    state::ingest("READY", r#"{"user":{"id":"11","username":"me"}}"#);
+    state::ingest(
+        "MESSAGE_CREATE",
+        r#"{"id":"21","channel_id":"31","author":{"id":"11","username":"me","avatar":"a_abc"}}"#,
+    );
+    state::ingest(
+        "MESSAGE_CREATE",
+        r#"{"id":"22","channel_id":"31","author":{"id":"12","username":"other","discriminator":"0007"}}"#,
+    );
+    let css = r#"
+        [data-author-id="11"][data-author-username="me"][data-is-self="true"] { opacity: .25; }
+        [data-is-self="false"] { opacity: .75; }
+        [data-author-id] #avatar { background-image: var(--avatar-url-256); }
+    "#;
+    styles::register_style("ThemeAttributes", "row-test", css).unwrap();
+    refresh(styles::theme_revision());
+    surface_refs::draw(1, false, false, || {
+        settings_model::set(key, false);
+        assert!(MessageTheme::for_row(31, 21).is_none());
+        settings_model::set(key, true);
+        assert!(MessageTheme::for_row(32, 21).is_none());
+        for (identity, message, opacity, avatar) in [
+            (1, 21, 0.25, "avatars/11/a_abc.gif"),
+            (2, 22, 0.75, "embed/avatars/2.png"),
+        ] {
+            surface_refs::register_message(identity, MessageTheme::for_row(31, message).unwrap());
+            let _row = enter(identity, "", 0, &[], BTreeMap::new);
+            let mut alpha = None;
+            apply(identity, "", State::default(), |name, value| {
+                if name == "opacity" {
+                    alpha = Some(value);
+                }
+            });
+            assert_eq!(alpha, Some(style::Value::Scalar(1, opacity)));
+            let mut url = None;
+            apply(3, "avatar", State::default(), |_, value| {
+                if let style::Value::Picture(Some(picture)) = value {
+                    url = Some(picture.url.clone());
+                }
+            });
+            assert_eq!(url, Some(format!("https://cdn.discordapp.com/{avatar}?size=256")));
+        }
+    });
+    surface_refs::draw(1, false, false, || {
+        assert!(surface_refs::message_theme(1).is_none());
+        assert!(surface_refs::message_theme(2).is_none());
+    });
+    styles::unregister_style("ThemeAttributes", "row-test");
+    refresh(styles::theme_revision());
+    settings_model::write_quiet(key, previous);
+    state::reset();
+}
+
+#[test]
+fn native_key_selects_only_the_requested_dm_row() {
+    let sheet = compile(r#"#dm-row-frame[data-native-key="848339671629299742"] { display: none; }"#);
+    assert!(sheet.styles_ids);
+    let channel = 848339671629299742;
+    for key in [Some(channel), Some(channel + 1), None] {
+        let state = State {
+            native_key: key,
+            ..State::default()
+        };
+        let selector = &sheet.rules[0].selector;
+        assert_eq!(
+            selector.matches("dm-row-frame", &Variables::new(), state, &[]),
+            key == Some(channel)
+        );
+        assert!(!selector.matches("dm-avatar", &Variables::new(), state, &[]));
+    }
 }
 
 #[test]
@@ -2166,6 +2446,33 @@ fn svg_selectors_match_children_without_styling_the_parent() {
 }
 
 #[test]
+fn layout_closure_preserves_stateful_parents_and_deduplicates_plain_divs() {
+    let sheet = compile(r#"#account-trigger div:not([id]) > #mana-node { content: "sample" }"#);
+    let _trigger = enter(1, "account-trigger", 0, &[], BTreeMap::new);
+    for depth in [0, 3] {
+        let mut parents = Vec::new();
+        for index in 0..depth {
+            parents.push(enter(index + 10, "el", 0, &[], BTreeMap::new));
+        }
+        for (wrapper, expected) in [("avatar", false), ("", true)] {
+            let _drawable = enter(2, wrapper, 0, &[], BTreeMap::new);
+            let _closure = enter(2, wrapper, 0, &[], BTreeMap::new);
+            ANCESTORS.with_borrow(|path| {
+                assert_eq!(path.len(), depth + 2);
+                assert_eq!(
+                    sheet.rules[0]
+                        .selector
+                        .matches("mana-node", &Variables::new(), State::default(), path),
+                    expected
+                );
+            });
+        }
+        while parents.pop().is_some() {}
+    }
+    ANCESTORS.with_borrow(|path| assert_eq!(path.len(), 1));
+}
+
+#[test]
 fn components_match_by_type_and_separate_direct_children() {
     let _outer = enter(1, "outer", 0, &[], BTreeMap::new);
     {
@@ -2263,6 +2570,32 @@ fn div_selectors_distinguish_named_and_anonymous_children() {
             visit_rules(&sheet, id, &Variables::new(), false, &[], false, |_, _| matched = true);
             assert_eq!(matched, expected, "{selector} on {id}");
         }
+    }
+}
+
+#[test]
+fn declutter_profile_overlay_only_matches_wider_children_of_the_current_card() {
+    // Full profile ancestry from the Canary layout trace.
+    let _modal = enter(1, "profile-modal", 1, &[], BTreeMap::new);
+    let _body = enter(2, "", 2, &[], BTreeMap::new);
+    let _container = enter(3, "", 3, &[], BTreeMap::new);
+    let _content = enter(4, "", 4, &[], BTreeMap::new);
+    let _header = enter(5, "el", 5, &[], BTreeMap::new);
+    let _frame = enter(6, "el", 6, &[], BTreeMap::new);
+    for (card_width, child_width, expected) in [
+        (Some(300.0), Some(316.0), true),
+        (Some(300.0), Some(300.0), false),
+        (Some(300.0), Some(268.0), false),
+        (Some(0.0), Some(316.0), false),
+        (None, Some(316.0), false),
+        (Some(300.0), None, false),
+    ] {
+        let _card = enter(7, "el", 7, &[], BTreeMap::new);
+        assert!(!profile_overlay(|| card_width));
+        let _layer = enter(8, "el", 8, &[], BTreeMap::new);
+        assert_eq!(profile_overlay(|| child_width), expected);
+        let _nested = enter(9, "el", 9, &[], BTreeMap::new);
+        assert!(!profile_overlay(|| Some(500.0)));
     }
 }
 
@@ -2476,6 +2809,43 @@ fn surface_css_custom_properties_follow_their_declaring_surface() {
     assert_eq!(values.get("width").cloned(), style::parse("width", "60px"));
 }
 
+#[test]
+fn collapsible_account_foreground_does_not_slide_its_buttons() {
+    let plugin = include_str!("../../../../../plugins/collapsibleUi/index.ts");
+    let (_, template) = plugin.split_once("const collapsibleCss = `").unwrap();
+    let (css, _) = template.split_once("`;").unwrap();
+    let sheet = compile(css);
+    let mut parent = [Element {
+        identity: 1,
+        id: "account-row".into(),
+        attributes: BTreeMap::from([
+            ("data-vc-collapsible-ui-enabled".into(), "".into()),
+            ("data-vc-collapsible-ui-user-area".into(), "".into()),
+        ]),
+        inline: Variables::new(),
+        state: State::default(),
+        prepaint_hover: None,
+        profile_width: None,
+        last_child_hover: false,
+        pointer_events: None,
+        own: false,
+        children: BTreeMap::new(),
+    }];
+    let transform = |parent: &[Element]| {
+        let mut transform = None;
+        visit_rules(&sheet, "", &Variables::new(), false, parent, false, |name, value| {
+            if name == "transform" {
+                transform = Some(value);
+            }
+        });
+        transform
+    };
+    assert_eq!(transform(&parent), style::parse("transform", "translate(0px, 12px)"));
+    parent[0]
+        .attributes
+        .insert("data-vc-collapsible-ui-account-foreground".into(), "".into());
+    assert_eq!(transform(&parent), style::parse("transform", "none"));
+}
 #[test]
 fn surface_css_focus_within_composes_with_hover_and_selector_lists() {
     let sheet = compile(
@@ -2842,4 +3212,57 @@ fn quickcss_reports_lines_without_discarding_neighboring_rules() {
     let issues = diagnostics(css);
     assert_eq!(issues.iter().map(|i| i.0).collect::<Vec<_>>(), [3, 4, 7], "{issues:?}");
     assert_eq!(compile(css).rules.len(), 1);
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn profile_tag_row() -> bool {
+    ANCESTORS.with_borrow(|path| {
+        let [outer @ .., parent, _] = path.as_slice() else {
+            return false;
+        };
+        parent.id == "el" && outer.iter().any(|node| node.id == "profile-modal")
+    })
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+#[test]
+fn declutter_limits_tag_rows_to_the_profile_modal() {
+    let _other = enter(10, "el", 100, &[], BTreeMap::new);
+    let _row = enter(20, "", 200, &[], BTreeMap::new);
+    assert!(!profile_tag_row());
+    let _profile = enter(30, "profile-modal", 300, &[], BTreeMap::new);
+    let _group = enter(40, "el", 400, &[], BTreeMap::new);
+    assert!(!profile_tag_row());
+    let _identity = enter(50, "", 500, &[], BTreeMap::new);
+    assert!(profile_tag_row());
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl ElementScope {
+    pub(super) fn entered(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn composer_actions() -> bool {
+    ANCESTORS.with_borrow(|path|matches!(path.as_slice(),[..,scroller,_,row] if scroller.id=="composer-scroller" && matches!(row.state.position,Some((3,_)))))
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+#[test]
+fn declutter_gift_only_matches_the_composer_action_row() {
+    let _scroller = enter(10, "composer-scroller", 100, &[], BTreeMap::new);
+    let _parent = enter(20, "", 200, &[], BTreeMap::new);
+    ANCESTORS.with_borrow_mut(|path| {
+        path[1].children.extend([(300, (2, 2)), (400, (3, 1))]);
+    });
+    {
+        let _input = enter(30, "", 300, &[], BTreeMap::new);
+        assert!(!composer_actions());
+    }
+    let _actions = enter(40, "", 400, &[], BTreeMap::new);
+    assert!(composer_actions());
+    let duplicate = enter(40, "", 400, &[], BTreeMap::new);
+    assert!(!duplicate.entered());
 }

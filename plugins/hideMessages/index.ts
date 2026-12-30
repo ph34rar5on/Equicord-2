@@ -1,34 +1,51 @@
 import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { addHeaderBarButton, updateHeaderBarButton } from "@api/HeaderBar";
 import { updateMessage } from "@api/MessageUpdater";
-import { definePluginSettings } from "@api/Settings";
-import { ChannelStore } from "@api/Stores";
+import { isPluginEnabled } from "@api/PluginManager";
+import { definePluginSettings, Settings } from "@api/Settings";
+import { ChannelStore, UserStore } from "@api/Stores";
+import { registerStyle, unregisterStyle } from "@api/Styles";
 import { EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
-import { getContextMessage } from "../viewRaw/messageContext";
 
-const hiddenMessages = new Map<string, { channelId: string; original: Record<string, unknown>; }>();
+const hiddenMessages = new Map<string, string>();
 const hiddenChannels = new Set<string>();
+const dmToggle = "hidden-dms";
+let removeToggle: (() => void) | undefined;
+let showHidden = false;
 let active = false;
 
-async function hideMessage(event: { channelId?: string; messageId?: string; }): Promise<void> {
-    const { channelId, messageId } = event;
-    if (!channelId || !messageId || hiddenMessages.has(messageId)) return;
-    const original = (await getContextMessage(event)) ?? { id: messageId, channel_id: channelId };
-    if (!active || hiddenMessages.has(messageId)) return;
-    hiddenMessages.set(messageId, { channelId, original });
-    updateMessage(channelId, messageId, {
-        __equicordHidden: true,
-        content: "",
-        attachments: [],
-        embeds: [],
-        components: [],
-        sticker_items: [],
-        message_snapshots: [],
+function refreshDms() {
+    if (!hiddenChannels.size) {
+        showHidden = false;
+        removeToggle?.();
+        removeToggle = undefined;
+        unregisterStyle(dmToggle);
+        return;
+    }
+    if (showHidden) unregisterStyle(dmToggle);
+    else registerStyle(dmToggle, [...hiddenChannels].map(id =>
+        `#dm-wrap[data-native-key="${id}"], #dm-row-frame[data-native-key="${id}"] { display: none !important; }`,
+    ).join("\n"));
+    const button = {
+        icon: showHidden ? "icons/EyeSlash.svg" : "icons/Eye.svg",
+        tooltip: showHidden ? "Hide Hidden DMs" : "Show Hidden DMs",
+        active: showHidden,
+    };
+    if (removeToggle) updateHeaderBarButton(dmToggle, button);
+    else removeToggle = addHeaderBarButton(dmToggle, {
+        ...button,
+        onClick() {
+            showHidden = !showHidden;
+            refreshDms();
+        },
     });
 }
 
-function handleHideClick(event: Equicord.UiClickEvent) {
-    void hideMessage(event);
+function handleHideClick({ channelId, messageId }: Equicord.UiClickEvent) {
+    if (!active || !channelId || !messageId || hiddenMessages.has(messageId)) return;
+    hiddenMessages.set(messageId, channelId);
+    updateMessage(channelId, messageId, { __equicordHidden: true });
 }
 
 function findDm(channelId: string | undefined, userId: string | undefined): Record<string, any> | undefined {
@@ -36,7 +53,7 @@ function findDm(channelId: string | undefined, userId: string | undefined): Reco
         Boolean(
             candidate?.type === 1
             && (candidate.recipient_ids?.includes(uid)
-                || candidate.recipients?.some((user: { id: string; }) => String(user.id) === uid)),
+                || candidate.recipients?.some((user: string | { id: string; }) => (typeof user === "string" ? user : user?.id) === uid)),
         );
     const channel = channelId ? ChannelStore.getChannel(channelId) : undefined;
     return userId
@@ -60,16 +77,22 @@ const messageCtxPatch: NavContextMenuPatchCallback = (children, { messageId }) =
 
 const userCtxPatch: NavContextMenuPatchCallback = (children, { channelId, userId }) => {
     const dm = findDm(channelId, userId);
-    if (!dm) return;
+    if (!dm || !/^\d+$/.test(dm.id)) return;
     const group = findGroupChildrenByChildId("close-dm", children);
     if (!group) return;
     const dmId = String(dm.id);
+    if (isPluginEnabled("PinDMs")) {
+        const account = UserStore.getCurrentUser()?.id || "default";
+        const categories = Settings.plugins.PinDMs.userBasedCategoryList?.[account];
+        if (Array.isArray(categories) && categories.some(category => category?.channels?.includes(dmId))) return;
+    }
     group.splice(group.findIndex(row => row.id === "close-dm"), 0, {
         id: "vc-hidemessages-dm",
         label: hiddenChannels.has(dmId) ? "Unhide DM" : "Hide DM",
         icon: "icons/Eye.svg",
         onClick() {
             if (!hiddenChannels.delete(dmId)) hiddenChannels.add(dmId);
+            refreshDms();
         },
     } as Equicord.ContextMenuRow);
 };
@@ -81,14 +104,6 @@ const settings = definePluginSettings({
         default: false,
     },
 });
-
-function clearHiddenMessages() {
-    for (const [messageId, { channelId, original }] of hiddenMessages) {
-        updateMessage(channelId, messageId, { ...original, __equicordHidden: false });
-    }
-    hiddenMessages.clear();
-    hiddenChannels.clear();
-}
 
 definePlugin({
     name: "HideMessages",
@@ -120,23 +135,33 @@ definePlugin({
 
     stop() {
         active = false;
-        clearHiddenMessages();
+        for (const [messageId, channelId] of hiddenMessages) {
+            updateMessage(channelId, messageId, { __equicordHidden: false });
+        }
+        hiddenMessages.clear();
+        hiddenChannels.clear();
+        refreshDms();
+    },
+
+    renderMessageAccessory({ message }) {
+        if (hiddenMessages.get(message.id) === message.channel_id && message.channel_id) return { type: "hide_message" };
+    },
+
+    gateway: {
+        "equicord:messages-loaded"({ channelId }: { channelId: string }) {
+            for (const [id, channel] of hiddenMessages) {
+                if (channel === channelId) updateMessage(channelId, id, { __equicordHidden: true });
+            }
+        },
+        CHANNEL_DELETE({ id }: { id: string }) {
+            if (hiddenChannels.delete(id)) refreshDms();
+        },
     },
 
     gatewayBefore: {
         MESSAGE_CREATE(data: Record<string, any>) {
             if (!data) return;
             if (typeof data.id === "string" && hiddenMessages.has(data.id)) return false;
-            if (typeof data.channel_id === "string" && hiddenChannels.has(data.channel_id)) return false;
-        },
-        MESSAGE_UPDATE(data: Record<string, any>) {
-            const hidden = typeof data?.id === "string" ? hiddenMessages.get(data.id) : undefined;
-            if (!hidden) return;
-            Object.assign(hidden.original, data);
-            return false;
-        },
-        TYPING_START(data: Record<string, any>) {
-            if (typeof data?.channel_id === "string" && hiddenChannels.has(data.channel_id)) return false;
         },
     },
 });

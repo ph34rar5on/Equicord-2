@@ -405,6 +405,23 @@ mod runtime {
         .flatten()
     }
 
+    /// Hands each Div's bounds to the scroll box measurement in widgets.
+    unsafe fn measure(div: *const u8, bounds: *const [f32; 4]) {
+        let Some(geometry) = SITES.get().and_then(|sites| sites.geometry.as_ref().ok()) else {
+            return;
+        };
+        if div.is_null() || bounds.is_null() {
+            return;
+        }
+        // SAFETY: the native call borrows the Div and its rendered bounds for this phase.
+        unsafe {
+            let inter = div.add(geometry.div_field).cast::<*const u8>().read_unaligned();
+            if !inter.is_null() {
+                super::super::widgets::note_prepaint(inter, bounds.read_unaligned());
+            }
+        }
+    }
+
     unsafe fn finish_bounds(scope: Option<BoundsScope>, result: *const u8) {
         if let Some((_mount, _focus, Some(target))) = scope {
             // SAFETY: native Div prepaint has initialized the result for paint.
@@ -439,6 +456,8 @@ mod runtime {
             usize,
         ) -> *mut u8;
         // SAFETY: the verified caller transfers the bounds by reference.
+        unsafe { measure(div, bounds) };
+        // SAFETY: the verified caller transfers the bounds by reference.
         let scope = unsafe { observe_bounds(div, bounds, window) };
         // SAFETY: the atomic contains the validated native prepaint trampoline.
         let original: Prepaint = unsafe { std::mem::transmute(DIV_PREPAINT.load(Ordering::Acquire)) };
@@ -460,6 +479,8 @@ mod runtime {
         x7: usize,
         out: *mut u8,
     ) -> crate::utils::arm64::Pair {
+        // SAFETY: the verified caller transfers the bounds by reference.
+        unsafe { measure(div, bounds) };
         // SAFETY: the verified caller transfers the bounds by reference.
         let scope = unsafe { observe_bounds(div, bounds, window) };
         let original = DIV_PREPAINT.load(Ordering::Acquire);

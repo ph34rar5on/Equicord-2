@@ -119,13 +119,16 @@ definePlugin({
     ],
 
     onBeforeRestRequest(request) {
-        const attachments: { filename: string; }[] | undefined = request.body?.attachments;
-        if (request.method !== "POST" || !/^\/channels\/\d+\/messages(?:\?|$)/.test(request.url) || !attachments?.length) return;
-        const nonce = String(request.body.nonce);
-        const shown = anonymisedUploads?.() ?? [];
-        const names = renamed.get(nonce) ?? attachments.map((attachment, i) =>
+        const route = /^\/channels\/\d+\/(messages|threads)(?:\?|$)/.exec(request.url)?.[1];
+        const message = route === "threads" ? request.body?.message : request.body;
+        const attachments: { filename: string; }[] | undefined = message?.attachments;
+        if (request.method !== "POST" || !route || !attachments?.length) return;
+        const nonce = message.nonce == null ? undefined : String(message.nonce);
+        // The forum post form has no anonymise buttons, the toggles belong to the chat composer
+        const shown = route === "messages" ? anonymisedUploads?.() ?? [] : [];
+        const names = (nonce && renamed.get(nonce)) || attachments.map((attachment, i) =>
             shown[i] ?? settings.store.anonymiseByDefault ? anonymise(attachment.filename) : attachment.filename);
-        renamed.set(nonce, names);
+        if (nonce) renamed.set(nonce, names);
         if (renamed.size > 20) renamed.delete(renamed.keys().next().value!);
         attachments.forEach((attachment, i) => attachment.filename = names[i]);
     },

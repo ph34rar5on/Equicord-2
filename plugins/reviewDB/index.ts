@@ -1,11 +1,12 @@
 import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
+import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore, MessageStore, RelationshipStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { confirmAction, openModal, showAlert } from "@utils/modal";
-import { openExternal, showToast } from "@utils/native";
+import { openExternal, openUserProfile, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const API_BASE = "https://manti.vendicated.dev/api/reviewdb";
@@ -39,7 +40,7 @@ interface Review {
     star?: number;
     type?: number;
     userVote?: boolean | null;
-    sender?: { username?: string; discordID?: string; badges?: ReviewBadge[]; };
+    sender?: { username?: string; discordID?: string; profilePhoto?: string; badges?: ReviewBadge[]; };
 }
 
 interface UserReviewsResponse {
@@ -58,12 +59,15 @@ interface ReviewNotification {
 }
 
 interface CurrentUserResponse {
+    type?: number;
+    discordID?: string;
     lastReviewID?: number;
     blockedUsers?: string[];
     notification?: ReviewNotification | null;
 }
 
 let running = false;
+let adminId: string | undefined;
 
 function currentUserId(): string {
     return UserStore.getCurrentUser()?.id ? String(UserStore.getCurrentUser()!.id) : "";
@@ -116,12 +120,15 @@ async function checkNewReviews() {
     if (!running) return;
     const token = getToken();
     if (!token) return;
+    const viewer = currentUserId();
     const profile = await reviewRequest<CurrentUserResponse>("/users", "POST").catch(() => undefined);
-    if (!running || !profile) return;
-
+    if (!running || !profile || !viewer || currentUserId() !== viewer || profile.discordID && profile.discordID !== viewer) return;
+    adminId = profile.type === 1 ? viewer : undefined;
     if (Array.isArray(profile.blockedUsers)) {
-        await DataStore.set(BLOCKED_KEY, profile.blockedUsers).catch(() => {});
+        await DataStore.set(`${BLOCKED_KEY}_${viewer}`, profile.blockedUsers).catch(() => {});
+        previews.clear();
     }
+    if (!running || currentUserId() !== viewer) return;
 
     const lastReviewId = profile.lastReviewID;
     if (settings.store.notifyReviews && typeof lastReviewId === "number") {
@@ -149,18 +156,62 @@ async function checkNewReviews() {
     }
 }
 
+async function setBlocked(viewer: string, discordId: string, block: boolean) {
+    await reviewRequest("/blocks", "PATCH", { action: block ? "block" : "unblock", discordId });
+    const key = `${BLOCKED_KEY}_${viewer}`;
+    const ids = new Set(await DataStore.get<string[]>(key));
+    if (block) ids.add(discordId);
+    else ids.delete(discordId);
+    await DataStore.set(key, [...ids]);
+    previews.clear();
+}
+
 async function showBlockedUsersModal() {
-    if (!getToken()) {
+    const viewer = currentUserId();
+    if (!viewer || !getToken()) {
         showAlert("ReviewDB", "Authorize with ReviewDB first to view and manage blocked users.");
         return;
     }
     try {
-        const blocks = await reviewRequest<Array<{ discordID?: string; username?: string; }>>("/blocks", "GET");
-        const list = Array.isArray(blocks) ? blocks : [];
-        const body = list.length
-            ? list.map(u => `• ${u.username || "Unknown"} (${u.discordID || "?"})`).join("\n")
-            : "No blocked users.";
-        showAlert("Blocked Users", body);
+        const blocks = await reviewRequest<Array<{ discordID: string; username?: string; profilePhoto?: string; }>>("/blocks");
+        if (!running || viewer !== currentUserId() || !Array.isArray(blocks)) return;
+        const users = new Map(blocks.filter(user => user?.discordID).map(user => [user.discordID, user]));
+        await DataStore.set(`${BLOCKED_KEY}_${viewer}`, [...users.keys()]);
+        previews.clear();
+        if (!running || viewer !== currentUserId()) return;
+        let busy = false;
+        let closed = false;
+        function body(): Equicord.UiNode {
+            if (!users.size) return { type: "text", text: "No blocked users." };
+            return {
+                type: "scroll", height: 420, gap: 8,
+                children: Array.from(users, ([id, user]) => ({
+                    type: "row", align: "center", gap: 8,
+                    children: [
+                        { type: "avatar", userId: id, name: user.username, src: user.profilePhoto, size: 32 },
+                        { type: "stack", flexGrow: 1, children: [{ type: "text", text: user.username || id }] },
+                        { type: "button", id: `unblock-${id}`, action: id, label: "Unblock", variant: "secondary", size: "small" },
+                    ],
+                })),
+            };
+        }
+        const modal = openModal({
+            title: "Blocked Users", body: body(),
+            onClose() { closed = true; },
+            async onAction(id) {
+                if (!running || closed || busy || viewer !== currentUserId() || !users.has(id)) return;
+                busy = true;
+                try {
+                    await setBlocked(viewer, id, false);
+                    users.delete(id);
+                    if (running && !closed && viewer === currentUserId()) modal.update({ body: body() });
+                } catch (err) {
+                    showToast?.(err instanceof Error ? err.message : "Could not unblock user.", "danger");
+                } finally {
+                    busy = false;
+                }
+            },
+        });
     } catch (err) {
         showAlert("ReviewDB", err instanceof Error ? err.message : "Could not fetch blocked users.");
     }
@@ -169,7 +220,39 @@ async function showBlockedUsersModal() {
 const settings = definePluginSettings({
     authorize: {
         type: OptionType.COMPONENT,
-        render: () => null,
+        render(): Equicord.UiNode {
+            return { type: "button", id: "rdb-auth", label: getToken() ? "Reauthorize" : "Authorize", action: "authorize" };
+        },
+        onAction() {
+            confirmAction({
+                title: "ReviewDB",
+                body: "Allow ReviewDB to access your Discord username, avatar and banner?",
+                confirmText: "Authorize",
+                async onConfirm() {
+                    const uid = currentUserId();
+                    if (!uid || !running) return;
+                    try {
+                        const { body } = await RestAPI.post({
+                            url: "/oauth2/authorize",
+                            query: { client_id: "915703782174752809", response_type: "code", redirect_uri: API_BASE + "/auth", scope: "identify" },
+                            body: { permissions: "0", authorize: true, integration_type: 0 },
+                        });
+                        const code = body?.location && new URL(body.location).searchParams.get("code");
+                        if (!code) throw new Error();
+                        const result = await fetch(API_BASE + "/auth?clientMod=vencord&code=" + encodeURIComponent(code), {
+                            headers: { Accept: "application/json" },
+                        });
+                        if (!result.ok) throw new Error();
+                        const { token } = await result.json<{ token?: string }>();
+                        if (!token || uid !== currentUserId() || !running) throw new Error();
+                        Storage.set(TOKENS_BY_USER_KEY, { ...Storage.get<Record<string, string>>(TOKENS_BY_USER_KEY, {}), [uid]: token });
+                        showToast?.("ReviewDB authorized.", "success");
+                    } catch {
+                        showToast?.("Could not authorize ReviewDB.", "danger");
+                    }
+                },
+            });
+        },
     },
     notifyReviews: {
         type: OptionType.BOOLEAN,
@@ -245,7 +328,8 @@ async function fetchReviewVotes(userId: string): Promise<Map<number, boolean>> {
 async function fetchReviews(
     userId: string,
     opts: { offset?: number; limit?: number; fetchVotes?: boolean; } = {},
-): Promise<{ reviews: Review[]; reviewCount: number; hasOptedOut: boolean; hasNextPage: boolean; }> {
+): Promise<{ reviews: Review[]; reviewCount: number; hasOptedOut: boolean; hasNextPage: boolean; blocked: Set<string>; }> {
+    const viewer = currentUserId();
     const url = new URL(`${API_BASE}/users/${encodeURIComponent(userId)}/reviews`);
     if (!settings.store.showWarning) url.searchParams.set("flags", String(WARNING_FLAG));
     if (opts.offset && opts.offset > 0) url.searchParams.set("offset", String(opts.offset));
@@ -261,11 +345,10 @@ async function fetchReviews(
     }
     const data = await res.json<UserReviewsResponse>();
     let list = Array.isArray(data?.reviews) ? data.reviews : [];
+    const blocked = new Set(await DataStore.get<string[]>(`${BLOCKED_KEY}_${viewer}`));
     if (settings.store.hideBlockedUsers) {
-        const blocked = new Set(RelationshipStore.getBlocked().map(r => String(r?.id)));
-        const localBlocked = (await DataStore.get<string[]>(BLOCKED_KEY)) ?? [];
-        for (const id of localBlocked) blocked.add(String(id));
-        list = list.filter(r => !blocked.has(String(r?.sender?.discordID ?? "")));
+        const hidden = new Set([...blocked, ...RelationshipStore.getBlocked().map(r => String(r?.id))]);
+        list = list.filter(r => !hidden.has(String(r?.sender?.discordID ?? "")));
     }
     if (opts.fetchVotes && list.length > 0) {
         const voteMap = await votesPromise;
@@ -287,6 +370,7 @@ async function fetchReviews(
     }
     return {
         reviews: list,
+        blocked,
         reviewCount: typeof data?.reviewCount === "number" ? data.reviewCount : list.length,
         hasOptedOut: Boolean(data?.hasOptedOut),
         hasNextPage: Boolean(data?.hasNextPage),
@@ -307,102 +391,220 @@ function openUserReviews(event: Equicord.UiClickEvent) {
 }
 
 function openReviews(targetId: string, displayName: string, type: ReviewType) {
-    void fetchReviews(targetId, { limit: REVIEWS_PER_PAGE, fetchVotes: true })
-        .then(({ reviews, reviewCount, hasOptedOut }) => {
-            if (!running) return;
-            if (hasOptedOut) {
-                showAlert(`${displayName}'s Reviews`, "This user has opted out of ReviewDB.");
-                return;
-            }
-            const rows: Equicord.UiNode[] = reviews.length
-                ? reviews.map(review => {
-                    const senderName = review.sender?.username || "Anonymous";
-                    const senderId = review.sender?.discordID ? String(review.sender.discordID) : undefined;
-                    const stamp = settings.store.hideTimestamps || !review.timestamp || review.type === ReviewType.System
-                        ? ""
-                        : formatReviewDate(review.timestamp);
-                    const badgeNodes: Equicord.UiNode[] = [];
-                    if (review.type === ReviewType.System) {
-                        badgeNodes.push({ type: "badge", text: "System", color: "brand" });
-                    }
-                    if (Array.isArray(review.sender?.badges)) {
-                        for (const b of review.sender!.badges.slice(0, 3)) {
-                            if (b?.name) badgeNodes.push({ type: "badge", text: b.name, color: "muted" });
-                        }
-                    }
-                    if (typeof review.score === "number") {
-                        const voteMark = review.userVote === true ? " ▲" : review.userVote === false ? " ▼" : "";
-                        badgeNodes.push({
-                            type: "badge",
-                            text: `${review.score >= 0 ? "+" : ""}${review.score}${voteMark}`,
-                            color: review.score > 0 ? "positive" : review.score < 0 ? "danger" : "muted",
-                        });
-                    }
-                    return {
-                        type: "row",
-                        align: "start",
-                        gap: 10,
-                        paddingX: 8,
-                        paddingY: 8,
-                        borderBottom: true,
-                        children: [
-                            { type: "avatar", userId: senderId, name: senderName, size: 36 },
-                            {
-                                type: "stack",
-                                gap: 3,
-                                flexGrow: 1,
-                                children: [
-                                    {
-                                        type: "row",
-                                        gap: 6,
-                                        align: "center",
-                                        wrap: true,
-                                        children: [
-                                            { type: "text", text: senderName, size: 14, weight: 600, color: "text" },
-                                            ...badgeNodes,
-                                            ...(stamp ? [{ type: "text", text: stamp, size: 12, color: "muted" } as Equicord.UiNode] : []),
-                                        ],
-                                    },
-                                    { type: "text", text: review.comment || "", size: 14, color: "text" },
-                                ],
-                            },
-                        ],
-                    };
-                })
-                : [{
-                    type: "stack",
-                    align: "center",
-                    paddingY: 32,
-                    children: [{ type: "text", text: `Looks like nobody reviewed this ${type === ReviewType.User ? "user" : "server"} yet. You could be the first!`, size: 14, color: "muted" }],
-                }];
+    const viewer = currentUserId();
+    let draft = "";
+    let pickingEmoji = false;
+    const emojis = ["😀", "😂", "🥹", "😍", "😭", "🤔", "👍", "❤️", "🔥", "🎉"];
+    let busy = false;
+    let closed = false;
+    let modal: Equicord.CustomModalHandle | undefined;
+    let data: Awaited<ReturnType<typeof fetchReviews>>;
+    let nextOffset = REVIEWS_PER_PAGE;
+    let pending: { review: Review; action: string } | undefined;
 
-            openModal({
-                title: reviewCount ? `${displayName}'s Reviews (${reviewCount} Reviews)` : `${displayName}'s Reviews`,
-                size: "lg",
-                body: {
-                    type: "stack",
-                    gap: 10,
+    function actions(review: Review) {
+        const author = review.sender?.discordID;
+        const options: string[] = [];
+        if (!viewer || !author || review.type === ReviewType.System) return options;
+        if (author !== viewer) {
+            options.push("Report");
+            if (viewer === targetId) options.push(data.blocked.has(author) ? "Unblock" : "Block");
+        }
+        if (viewer === targetId || viewer === author || viewer === adminId) options.push("Delete");
+        return options;
+    }
+
+    function render() {
+        const rows: Equicord.UiNode[] = [];
+        const footer: Equicord.UiNode[] = [];
+        for (const review of data.reviews) {
+            const { sender, score = 0 } = review;
+            const system = review.type === ReviewType.System;
+            const name = sender?.username || "Anonymous";
+            const own = !system && viewer && sender?.discordID === viewer;
+            const meta: Equicord.UiNode[] = [{ type: "text", text: name, size: 12, color: "muted" }];
+            if (system) meta.push({ type: "badge", text: "SYSTEM", color: "#ffffff", bg: "brand" });
+            for (const badge of sender?.badges?.slice(0, 3) ?? []) {
+                if (badge.icon?.startsWith("https://")) meta.push({ type: "image", src: badge.icon, size: 16, radius: 0 });
+                else if (badge.name) meta.push({ type: "text", text: badge.name, size: 12, color: "muted" });
+            }
+            if (!system && !settings.store.hideTimestamps && review.timestamp) {
+                meta.push({ type: "text", text: formatReviewDate(review.timestamp), size: 12, color: "muted" });
+            }
+            const controls = actions(review).map((label): Equicord.UiNode => ({
+                type: "button", id: `${label}-${review.id}`, label, action: `${label}:${review.id}`,
+                size: "small", variant: label === "Delete" ? "danger" : "secondary",
+            }));
+            if (pending?.review === review) {
+                controls.length = 0;
+                controls.push(
+                    { type: "text", text: pending.action === "Block" ? "Prevent future reviews on your profile?" : `${pending.action}?`, size: 12 },
+                    { type: "button", id: "cancel", action: "cancel", label: "Cancel", size: "small", variant: "secondary" },
+                    { type: "button", id: "confirm", action: "confirm", label: pending.action, size: "small", variant: "danger" },
+                );
+            }
+            const children: Equicord.UiNode[] = [
+                {
+                    type: "avatar", userId: sender?.discordID, src: sender?.profilePhoto, size: 36,
+                    name: system ? "✓" : name, fallbackColor: system ? "#146321" : undefined,
+                },
+                {
+                    type: "stack", gap: 0, flexGrow: 1, minWidth: 0,
                     children: [
-                        {
-                            type: "scroll",
-                            id: "rdb-reviews-scroll",
-                            height: 340,
-                            gap: 2,
-                            children: rows,
-                        },
+                        { type: "row", gap: 4, align: "center", wrap: true, children: meta, action: !system && sender?.discordID ? `profile:${review.id}` : undefined },
+                        { type: "text", text: review.comment || "", size: 13 },
+                        ...(controls.length ? [{ type: "row" as const, gap: 4, paddingY: 4, wrap: true, children: controls }] : []),
                     ],
                 },
-                footer: [
-                    { id: "rdb-close", label: "Close", variant: "secondary", action: "__eq_close__" },
-                ],
-            });
+            ];
+            if (!system) {
+                children.push(
+                    { type: "text", text: String(score), weight: 600, size: 14, color: score > 0 ? "positive" : score < 0 ? "danger" : "muted" },
+                    {
+                        type: "stack", gap: 0, flexShrink: 0,
+                        children: [true, false].map(up => ({
+                            type: "row", action: (up ? "up:" : "down:") + review.id, radius: 4,
+                            children: [{
+                                type: "icon", icon: up ? "icons/ChevronSmallUp.svg" : "icons/ChevronSmallDown.svg",
+                                size: 18, color: review.userVote === up ? up ? "positive" : "danger" : "muted",
+                            }],
+                        })),
+                    },
+                );
+            }
+            (own ? footer : rows).push({ type: "row", gap: 8, align: "center", paddingY: 8, flexShrink: 0, children });
+        }
+        if (data.hasNextPage) rows.push({ type: "button", id: "more", action: "more", label: "Load more", variant: "secondary" });
+        if (!data.reviews.length) rows.push({ type: "text", text: "No reviews yet.", color: "muted" });
+        const editing = footer.length > 0;
+        const target = type === ReviewType.User ? "@" + displayName : displayName;
+        if (pickingEmoji) footer.push({
+            type: "row", gap: 6, wrap: true,
+            children: emojis.map(emoji => ({
+                type: "row", action: "emoji:" + emoji, padding: 4, radius: 4,
+                children: [{ type: "text", text: emoji, size: 18 }],
+            })),
+        });
+        footer.push({
+            type: "row", gap: 8, align: "center",
+            children: [
+                {
+                    type: "stack", flexGrow: 1, minWidth: 0,
+                    children: [{ type: "input", id: "review", value: draft, action: "draft", placeholder: (editing ? "Update review for " : "Review ") + target }],
+                },
+                { type: "row", action: "emojis", children: [{ type: "icon", icon: "icons/ChatSmile.svg", size: 18, color: "muted" }] },
+                { type: "button", id: "submit", label: editing ? "Update" : "Post", size: "small", action: "submit" },
+            ],
+        });
+        const title = displayName + "'s Reviews (" + data.reviewCount + " Reviews)";
+        const body: Equicord.UiNode = {
+            type: "stack", width: 552, gap: 10, flexShrink: 1,
+            children: [
+                { type: "scroll", id: "rdb-reviews-scroll", height: 720, reservedHeight: (editing ? 310 : 210) + (pickingEmoji ? 48 : 0), gap: 2, children: rows },
+                { type: "stack", borderTop: true, paddingY: 10, gap: 8, children: footer },
+            ],
+        };
+        if (modal) modal.update({ title, body });
+        else modal = openModal({ title, size: "lg", body, onAction, onClose() { closed = true; } });
+    }
+
+    async function onAction(action: string, value?: string) {
+        if (!running || closed || viewer !== currentUserId()) return;
+        if (action === "draft") {
+            draft = value ?? "";
+            return;
+        }
+        if (busy) return;
+        busy = true;
+        try {
+            if (action === "confirm") {
+                if (!pending) return;
+                const { review, action: operation } = pending;
+                const author = review.sender?.discordID;
+                if (!author || !data.reviews.includes(review) || !actions(review).includes(operation)) return;
+                if (operation === "Report") {
+                    await reviewRequest("/reports", "PUT", { reviewid: review.id });
+                    showToast?.("Review reported.", "success");
+                } else if (operation === "Delete") {
+                    await reviewRequest(`/users/${review.id}/reviews`, "DELETE", { reviewid: review.id });
+                    previews.delete(targetId);
+                    data.reviews = data.reviews.filter(item => item !== review);
+                    data.reviewCount = Math.max(0, data.reviewCount - 1);
+                    if (data.hasNextPage) nextOffset--;
+                } else {
+                    const block = operation === "Block";
+                    await setBlocked(viewer, author, block);
+                    if (block) data.blocked.add(author);
+                    else data.blocked.delete(author);
+                    if (block && settings.store.hideBlockedUsers) data.reviews = data.reviews.filter(item => item.sender?.discordID !== author);
+                }
+                pending = undefined;
+            } else if (action === "cancel") {
+                pending = undefined;
+            } else if (action === "emojis") {
+                pickingEmoji = !pickingEmoji;
+            } else if (action.startsWith("emoji:")) {
+                const emoji = action.slice(6);
+                if (!emojis.includes(emoji)) return;
+                draft += emoji;
+                pickingEmoji = false;
+            } else if (action === "more") {
+                const page = await fetchReviews(targetId, { limit: REVIEWS_PER_PAGE, offset: nextOffset, fetchVotes: true });
+                data.reviews.push(...page.reviews.filter(r => r.type !== ReviewType.System));
+                data.hasNextPage = page.hasNextPage;
+                nextOffset += REVIEWS_PER_PAGE;
+            } else if (action === "submit") {
+                const comment = draft.trim();
+                if (!comment) return;
+                await reviewRequest("/users/" + encodeURIComponent(targetId) + "/reviews", "PUT", { userid: targetId, comment });
+                previews.delete(targetId);
+                pending = undefined;
+                if (draft.trim() === comment) draft = "";
+                data = await fetchReviews(targetId, { limit: REVIEWS_PER_PAGE, fetchVotes: true });
+                nextOffset = REVIEWS_PER_PAGE;
+            } else {
+                const [direction, id] = action.split(":");
+                const review = data.reviews.find(r => r.id === Number(id));
+                if (!review || review.type === ReviewType.System) return;
+                const author = review.sender?.discordID;
+                if (direction === "profile" && author) {
+                    openUserProfile?.(author);
+                    return;
+                }
+                if (author && actions(review).includes(direction)) {
+                    if (!getToken()) throw new Error("Authorize ReviewDB in the plugin settings first.");
+                    pending = { review, action: direction };
+                    render();
+                    return;
+                }
+                if (!["up", "down"].includes(direction)) return;
+                const isUpvote = direction === "up";
+                const remove = review.userVote === isUpvote;
+                await reviewRequest("/reviews/" + review.id + "/vote", remove ? "DELETE" : "POST", remove ? undefined : { isUpvote });
+                const delta = review.userVote == null || remove ? 1 : 2;
+                review.score = (review.score ?? 0) + (isUpvote !== remove ? delta : -delta);
+                review.userVote = remove ? null : isUpvote;
+            }
+            if (running && !closed && viewer === currentUserId()) render();
+        } catch (err) {
+            showToast?.(err instanceof Error ? err.message : "Could not update reviews.", "danger");
+        } finally {
+            busy = false;
+        }
+    }
+
+    void fetchReviews(targetId, { limit: REVIEWS_PER_PAGE, fetchVotes: true })
+        .then(result => {
+            if (!running || viewer !== currentUserId()) return;
+            if (result.hasOptedOut) {
+                showAlert(displayName + "'s Reviews", "This user has opted out of ReviewDB.");
+                return;
+            }
+            data = result;
+            render();
         })
         .catch(err => {
-            if (!running) return;
-            showAlert(
-                "ReviewDB",
-                err instanceof Error ? err.message : `Could not load reviews for ${displayName}.`,
-            );
+            if (running) showAlert("ReviewDB", err instanceof Error ? err.message : "Could not load reviews.");
         });
 }
 
@@ -445,19 +647,21 @@ definePlugin({
             if (user.bot) return null;
             const cached = previews.get(user.id);
             if (cached && Date.now() - cached.at < 60_000) return cached.node;
+            const viewer = currentUserId();
             const data = await fetchReviews(user.id, { limit: 4 }).catch(() => undefined);
-            if (!running) return null;
-            const node: Equicord.UiNode | null = data?.hasOptedOut ? null : {
+            if (!running || viewer !== currentUserId()) return null;
+            const visible = data?.reviews.filter(r => r.type !== ReviewType.System) ?? [];
+            const node: Equicord.UiNode | null = !data || data.hasOptedOut || !visible.length ? null : {
                 type: "profile_collection",
                 label: "User Reviews",
                 action: user.id,
-                count: data?.reviewCount ?? 0,
-                previews: (data?.reviews ?? []).filter(r => r.type !== ReviewType.System).slice(0, 3).map(({ sender }) => {
+                count: data.reviewCount,
+                previews: visible.slice(0, 3).map(({ sender }) => {
                     const id = sender?.discordID;
                     const avatar = id && UserStore.getUser(id)?.avatar;
                     return {
                         userId: id,
-                        src: avatar ? `https://cdn.discordapp.com/avatars/${id}/${avatar}.png?size=64` : undefined,
+                        src: sender?.profilePhoto?.startsWith("https://") ? sender.profilePhoto : avatar ? `https://cdn.discordapp.com/avatars/${id}/${avatar}.png?size=64` : undefined,
                         text: sender?.username?.slice(0, 1).toUpperCase() || "?",
                     };
                 }),
@@ -477,7 +681,11 @@ definePlugin({
     },
 
     gateway: {
-        READY: checkNewReviews,
+        READY() {
+            adminId = undefined;
+            previews.clear();
+            void checkNewReviews();
+        },
         "equicord:extension-click"(event: Equicord.UiClickEvent) {
             if (event.slot === "profile_collection" && event.owner === "ReviewDB" && event.action) {
                 openUserReviews({ ...event, userId: event.action });
@@ -487,6 +695,7 @@ definePlugin({
 
     stop() {
         running = false;
+        adminId = undefined;
         if (startupTimer !== null) {
             clearTimeout(startupTimer);
             startupTimer = null;

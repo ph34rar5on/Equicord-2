@@ -1,7 +1,7 @@
 import { addContextMenuItem } from "@api/ContextMenu";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, PermissionStore, SelectedChannelStore } from "@api/Stores";
+import { ChannelStore, GuildStore, MessageStore, PermissionStore, SelectedChannelStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, PermissionsBits } from "@utils/constants";
 import { confirmAction, openModal } from "@utils/modal";
@@ -16,21 +16,68 @@ const STICKER_EXT_MAP: Record<number, string> = {
     4: "gif",
 };
 
+const CUSTOM_EMOJI_RE = /<a?:(\w+)(?:~\d+)?:(\d{17,20})>|https:\/\/cdn\.discordapp\.com\/emojis\/(\d{17,20})\.[\w?&=%-]*/g;
+
 interface FoundExpression {
     kind: "emojis" | "stickers";
     id: string;
     name: string;
     url: string;
-    guildId: string;
+    guildId?: string;
     formatType: number;
 }
 
 const expressions = new WeakMap<Equicord.ContextMenuContext, FoundExpression | null>();
 
+function formatEmojiUrl(id: string): string {
+    return `https://cdn.discordapp.com/emojis/${id}.webp?size=128&lossless=true&animated=true`;
+}
+
+function formatStickerUrl(id: string, formatType: number): string {
+    return `https://media.discordapp.net/stickers/${id}.${STICKER_EXT_MAP[formatType] ?? "png"}?size=512&lossless=true&animated=true`;
+}
+
+function extractMessageEmojis(msg: Record<string, any> | undefined, selected?: string): { id: string; name: string; }[] {
+    if (selected) {
+        for (const guild of GuildStore.getGuilds()) {
+            const emoji = guild.emojis?.find((item: any) => item?.id === selected);
+            if (emoji?.name) return [{ id: selected, name: emoji.name }];
+        }
+    }
+    if (!msg) return [];
+    const found = new Map<string, string>();
+    const content = typeof msg.content === "string" ? msg.content : "";
+    for (const match of content.matchAll(CUSTOM_EMOJI_RE)) {
+        const id = match[2] || match[3];
+        if (!id || (selected && selected !== id) || found.has(id)) continue;
+        const name = match[1] || URL.parse(match[0])?.searchParams.get("name") || "FakeNitroEmoji";
+        found.set(id, name);
+    }
+    if (Array.isArray(msg.reactions)) {
+        for (const r of msg.reactions) {
+            const id = r?.emoji?.id ? String(r.emoji.id) : "";
+            if (id && (!selected || selected === id) && r.emoji.name) found.set(id, String(r.emoji.name));
+        }
+    }
+    return [...found.entries()].map(([id, name]) => ({ id, name }));
+}
+
+function extractMessageStickers(msg: Record<string, any> | undefined): { id: string; name: string; formatType: number; }[] {
+    if (!msg || !Array.isArray(msg.sticker_items)) return [];
+    const out: { id: string; name: string; formatType: number; }[] = [];
+    for (const s of msg.sticker_items) {
+        const id = s?.id ? String(s.id) : "";
+        const formatType = Number(s?.format_type ?? 1);
+        if (!id || formatType === 3) continue;
+        out.push({ id, name: String(s.name || id), formatType });
+    }
+    return out;
+}
+
 function openExpressionModal(url: string, name: string, target?: FoundExpression) {
     const sticker = target?.kind === "stickers";
     const guilds = target ? [] : GuildStore.getGuilds().filter(guild =>
-        PermissionStore.can(PermissionsBits.CREATE_GUILD_EXPRESSIONS, guild)
+        PermissionStore.can(PermissionsBits.CREATE_GUILD_EXPRESSIONS, guild),
     );
     const current = ChannelStore.getChannel(SelectedChannelStore.getChannelId() ?? "")?.guild_id;
     let guildId = target?.guildId ?? guilds.find(guild => guild.id === current)?.id ?? guilds[0]?.id;
@@ -38,7 +85,10 @@ function openExpressionModal(url: string, name: string, target?: FoundExpression
     const children: Equicord.UiNode[] = [{ type: "image", src: url, size: 96 }];
     if (!target) {
         children.push({
-            type: "select", id: "guild", action: "guild", value: guildId ?? "",
+            type: "select",
+            id: "guild",
+            action: "guild",
+            value: guildId ?? "",
             options: guilds.map(guild => ({ label: guild.name, value: guild.id })),
         });
     }
@@ -63,7 +113,7 @@ function openExpressionModal(url: string, name: string, target?: FoundExpression
             }
             saving = true;
             try {
-                if (target) {
+                if (target?.guildId) {
                     await RestAPI.patch({ url: `/guilds/${target.guildId}/${target.kind}/${target.id}`, body: { name } });
                 } else {
                     const response = await fetch(url);
@@ -74,6 +124,7 @@ function openExpressionModal(url: string, name: string, target?: FoundExpression
                     for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
                     await RestAPI.post({ url: `/guilds/${guildId}/emojis`, body: { name, image: `data:${type};base64,${btoa(binary)}` } });
                 }
+                showToast?.(target ? "Expression updated." : "Emoji uploaded!", "success");
                 modal.close();
             } catch (error) {
                 showToast?.(String(error), "critical");
@@ -90,25 +141,39 @@ function expressionAction(run: (target: FoundExpression) => void, mode: "edit" |
         const id = stickerId ?? emojiId;
         if (!id || (mode === "sticker" && !stickerId)) return null;
         if (!expressions.has(context)) {
-            expressions.set(context, null);
             const kind = stickerId ? "stickers" : "emojis";
+            let resolved: FoundExpression | null = null;
             for (const guild of GuildStore.getGuilds()) {
                 if (!Array.isArray(guild[kind])) continue;
                 const item = guild[kind].find((entry: any) => String(entry?.id) === id);
                 if (!item) continue;
                 const formatType = Number(item.format_type ?? 1);
-                const url = stickerId
-                    ? `https://media.discordapp.net/stickers/${id}.${STICKER_EXT_MAP[formatType] ?? "png"}?size=512&lossless=true&animated=true`
-                    : `https://cdn.discordapp.com/emojis/${id}.webp?size=128&lossless=true&animated=true`;
-                expressions.set(context, { kind, id, name: item.name || id, url, guildId: guild.id, formatType });
+                resolved = {
+                    kind,
+                    id,
+                    name: item.name || id,
+                    url: stickerId ? formatStickerUrl(id, formatType) : formatEmojiUrl(id),
+                    guildId: guild.id,
+                    formatType,
+                };
                 break;
             }
+            if (!resolved) {
+                resolved = {
+                    kind,
+                    id,
+                    name: stickerId ? `sticker_${id.slice(-4)}` : `emoji_${id.slice(-4)}`,
+                    url: stickerId ? formatStickerUrl(id, 1) : formatEmojiUrl(id),
+                    formatType: 1,
+                };
+            }
+            expressions.set(context, resolved);
         }
         const target = expressions.get(context);
         if (!target || (mode === "sticker" && target.formatType === 3)) return null;
         if (mode === "clone" && stickerId) return null;
         if (mode === "edit" || mode === "delete") {
-            if (!PermissionStore.can(PermissionsBits.MANAGE_GUILD_EXPRESSIONS, GuildStore.getGuild(target.guildId))) return null;
+            if (!target.guildId || !PermissionStore.can(PermissionsBits.MANAGE_GUILD_EXPRESSIONS, GuildStore.getGuild(target.guildId))) return null;
             return { label: (mode === "edit" ? "Edit " : "Delete ") + (stickerId ? "Sticker" : "Emoji"), onClick: () => run(target) };
         }
         return { onClick: () => run(target) };
@@ -124,14 +189,14 @@ function clearMenus(): void {
 function registerMenus(): void {
     clearMenus();
 
-    cleanups.push(
-        addContextMenuItem("expression-picker", {
+    for (const nav of ["expression-picker", "image-context"]) {
+        cleanups.push(addContextMenuItem(nav, {
             icon: "icons/ReactionPlus.svg",
             id: "vc-em-clone",
             label: "Clone Emoji",
             render: expressionAction(target => openExpressionModal(target.url, target.name), "clone"),
-        }),
-    );
+        }));
+    }
 
     if (settings.store.stickerCopyAndOpen) {
         cleanups.push(
@@ -168,7 +233,7 @@ function registerMenus(): void {
                 label: "Delete Expression",
                 danger: true,
                 render: expressionAction(target => {
-                    if (!PermissionStore.can(PermissionsBits.MANAGE_GUILD_EXPRESSIONS, GuildStore.getGuild(target.guildId))) return;
+                    if (!target.guildId || !PermissionStore.can(PermissionsBits.MANAGE_GUILD_EXPRESSIONS, GuildStore.getGuild(target.guildId))) return;
                     const kindLabel = target.kind === "emojis" ? "Emoji" : "Sticker";
                     confirmAction({
                         title: `Delete ${target.name}`,
@@ -187,31 +252,103 @@ function registerMenus(): void {
 
     cleanups.push(
         addContextMenuItem("message", {
-            icon: "icons/ImagePlus.svg",
-            id: "vc-em-upload-as-emoji",
-            label: "Upload as Emoji",
+            icon: "icons/ReactionPlus.svg",
+            id: "vc-em-msg-clone-emoji",
+            label: "Clone Emoji",
             render(context) {
-                if (!context.attachmentId || !context.messageId || !context.channelId) return null;
+                if (!context.channelId || !context.messageId) return null;
+                const raw = MessageStore.getMessage(context.channelId, context.messageId);
+                const msg = raw?.message_snapshots?.[0]?.message ?? raw;
+                const emojis = extractMessageEmojis(msg, context.emojiId);
+                if (!emojis.length) return null;
+                if (emojis.length === 1) {
+                    const [e] = emojis;
+                    return {
+                        label: `Clone :${e.name}:`,
+                        onClick: () => openExpressionModal(formatEmojiUrl(e.id), e.name),
+                    };
+                }
                 return {
-                    async onClick() {
-                        const rawMsg = await getContextMessage(context);
-                        const msg = rawMsg?.message_snapshots?.[0]?.message ?? rawMsg;
-                        const attachments: any[] = Array.isArray(msg?.attachments) ? msg.attachments : [];
-                        const img = attachments.find(a =>
-                            String(a?.id) === context.attachmentId && typeof a?.url === "string" &&
-                            (String(a?.content_type ?? "").startsWith("image/") || /\.(?:png|jpe?g|gif|webp)(?:\?|$)/i.test(a.url)),
-                        );
-                        if (!img?.url) {
-                            showToast?.("ExpressionManager: no image attachment found on this message.", "warning");
-                            return;
-                        }
-                        const name = String(img.filename ?? "").replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 32);
-                        openExpressionModal(img.url, name);
-                    },
+                    label: "Clone Emoji",
+                    children: emojis.map(e => ({
+                        id: `vc-em-msg-clone-${e.id}`,
+                        label: `:${e.name}:`,
+                        onClick: () => openExpressionModal(formatEmojiUrl(e.id), e.name),
+                    })),
                 };
             },
         }),
     );
+
+    if (settings.store.stickerCopyAndOpen) {
+        for (const action of ["copy", "open"]) {
+            const id = `vc-em-msg-${action}-sticker`;
+            cleanups.push(addContextMenuItem("message", {
+                icon: action === "copy" ? "icons/Link.svg" : "icons/LinkExternalSmall.svg",
+                id,
+                label: action === "copy" ? "Copy Sticker Link" : "Open Sticker Link",
+                render(context) {
+                    if (!context.channelId || !context.messageId) return null;
+                    const raw = MessageStore.getMessage(context.channelId, context.messageId);
+                    const msg = raw?.message_snapshots?.[0]?.message ?? raw;
+                    const stickers = extractMessageStickers(msg).filter(s => !context.stickerId || s.id === context.stickerId);
+                    if (!stickers.length) return null;
+                    const children = stickers.map(sticker => ({
+                        id: `${id}-${sticker.id}`,
+                        label: sticker.name,
+                        onClick() {
+                            const url = formatStickerUrl(sticker.id, sticker.formatType);
+                            if (action === "open") openExternal?.(url);
+                            else if (copyToClipboard?.(url)) showToast?.("Link copied!", "success");
+                        },
+                    }));
+                    return children.length === 1 ? { onClick: children[0].onClick } : { children };
+                },
+            }));
+        }
+    }
+
+    for (const nav of ["message", "image-context"]) {
+        cleanups.push(addContextMenuItem(nav, {
+            icon: "icons/ImagePlus.svg",
+            id: "vc-em-upload-as-emoji",
+            label: "Upload as Emoji",
+            render(context) {
+                const { attachmentId, messageId } = context;
+                if (nav === "image-context" && !attachmentId) return null;
+                const channelId = context.channelId ?? SelectedChannelStore.getChannelId();
+                if (!channelId || (!attachmentId && !messageId)) return null;
+                const findImage = (raw?: Record<string, any>) => {
+                    const message = raw?.message_snapshots?.[0]?.message ?? raw;
+                    return message?.attachments?.find((item: any) =>
+                        (!attachmentId || item?.id === attachmentId)
+                        && typeof item?.url === "string"
+                        && (String(item.content_type ?? "").startsWith("image/") || /\.(?:png|jpe?g|gif|webp)(?:\?|$)/i.test(item.url)),
+                    );
+                };
+                const cached = messageId ? MessageStore.getMessage(channelId, messageId) : undefined;
+                let image = findImage(cached);
+                if (!messageId) {
+                    for (const message of MessageStore.getMessages(channelId)) {
+                        image = findImage(message);
+                        if (image) break;
+                    }
+                }
+                if (!image && (cached || !messageId || !attachmentId)) return null;
+                return {
+                    async onClick() {
+                        const img = image ?? findImage(await getContextMessage({ channelId, messageId }));
+                        if (!img) {
+                            showToast?.("Image attachment unavailable.", "warning");
+                            return;
+                        }
+                        const name = String(img.filename ?? "").replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 32) || "emoji";
+                        openExpressionModal(img.url, name);
+                    },
+                };
+            },
+        }));
+    }
 }
 
 const settings = definePluginSettings({

@@ -43,6 +43,23 @@ Build Equicord:
 just build
 ```
 
+For redistribution, run `node scripts/third-party-licenses.mjs` and include `dist/THIRD-PARTY-LICENSES.txt` with the binaries.
+
+### Optional Rushc build
+
+Run `just build-native` for a debug build or `just build-native-release` for an optimized build. Windows also needs `clang`, `lld-link` and `llvm-dlltool`.
+
+When the repository includes `rushc.json`, the first build downloads the matching release archive, checks its SHA-256 hash and extracts it under `target/rushc-tools`. To pin a version, review the release's `rushc.json` and commit it at the repository root. Without a pin the recipes use `rushc` from PATH. Set `RUSHC` to a local compiler path to override either choice.
+
+For a local build, run `cargo build --release --locked` in the Rushc checkout and add its `target/release` directory to the front of your PATH. Then run these commands from the Equicord checkout.
+
+```shell
+rustup component add rust-src
+just build-native
+```
+
+These experimental builds bundle the plugins and write the loader and injector to `target/rushc-native` or its `release` subdirectory. Rushc archives include Cargo and the Rust standard library sources. The launch and install recipes still use the release build from `just build`.
+
 ### Running
 
 Windows
@@ -52,6 +69,16 @@ just inject
 ```
 
 Close Discord Phoenix first. `just uninject` removes it, and `just launch` starts Phoenix with Equicord loaded once.
+
+All three take the folder of a Phoenix install that is somewhere else.
+
+```shell
+just inject C:\path\to\discord-phoenix
+```
+
+On Windows, `just inject` can change the signed Discord executable. [Issue #230](https://github.com/Equicord/Equicord-2/issues/230) reports a "Discord installation is corrupt" warning and repeated DiscordSystemHelper signature failures when registering elevated keybinds.
+
+If this happens, close Phoenix and run `just uninject` for the affected build. If the warning persists when starting Discord normally, reinstall that channel from Discord. Use `just launch` on a clean install to leave the executable and future updates unchanged.
 
 Linux
 
@@ -102,7 +129,7 @@ target\release\equicord-inject.exe --install --name "My Chat" --icon C:\path\to\
 just launch --name "My Chat" --icon /path/to/icon.png /path/to/discord-phoenix
 ```
 
-On Windows, `just inject` also takes them, but a name with spaces only works with the command above. On Linux and macOS, launching without them goes back to the default. The macOS `just inject` refuses them, because it keeps Discord's own app.
+On Windows, `just inject` also takes them, but a name or path with spaces only works with the command above. On Linux and macOS, launching without them goes back to the default. The macOS `just inject` refuses them, because it keeps Discord's own app.
 
 The log is in `~/.local/share/equicord/equicord.log` on Linux and macOS.
 

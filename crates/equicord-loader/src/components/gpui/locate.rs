@@ -51,6 +51,26 @@ pub fn unzoomed<T>(build: impl FnOnce() -> T) -> T {
     build()
 }
 
+// GPUI stores the solid colour and gradient data side by side. A style
+// without a fill can leave the payload uninitialized.
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct NativeBackground {
+    tag: u32,
+    color_space: u32,
+    solid: [f32; 4],
+    gradient: [u32; 12],
+}
+
+impl NativeBackground {
+    pub(super) fn solid(solid: [f32; 4]) -> Self {
+        Self {
+            solid,
+            ..Self::default()
+        }
+    }
+}
+
 pub struct Style {
     pub(super) ptr: *mut u8,
     pub layout: &'static Layout,
@@ -81,10 +101,7 @@ impl Style {
     }
 
     pub fn background(&self, color: [f32; 4]) {
-        let at = self.layout.background;
-        self.put(at, 0u64);
-        self.put(at + 8, color);
-        self.put(at + 0x18, [0u64; 6]);
+        self.put(self.layout.background, NativeBackground::solid(color));
     }
 
     pub fn flex_grow(&self, value: f32) {
@@ -147,7 +164,7 @@ pub struct Raster {
 }
 
 fn raster_object_fit(image: &Image, construct: usize, extent: usize) -> Option<usize> {
-    if !cfg!(all(windows, target_arch = "x86_64")) || image.arm64 {
+    if image.arm64 {
         return None;
     }
     let (_, end) = image.function_bounds(construct)?;
@@ -167,8 +184,14 @@ fn raster_object_fit(image: &Image, construct: usize, extent: usize) -> Option<u
         }
         ControlFlow::Continue(())
     });
-    let ([_], Some((Target::Direct(finalizer), Value::Stack(fit), Value::Stack(img)))) = (&fits[..], finalize) else {
+    let ([_], Some((target, Value::Stack(fit), Value::Stack(img)))) = (&fits[..], finalize) else {
         return None;
+    };
+    // Linux calls the finalizer through its GOT slot.
+    let finalizer = match target {
+        Target::Direct(at) => at,
+        Target::Slot(slot) => image.slot(slot, Slots::InImage)?,
+        Target::Register(_) | Target::Memory(_) => return None,
     };
     let offset = fit - img;
     if offset <= 0 || offset + 8 > extent as i64 {
@@ -449,7 +472,7 @@ impl Layout {
         Ok(fields)
     }
 
-    pub(super) fn resolve(image: &Image) -> Result<Self, String> {
+    pub(crate) fn resolve(image: &Image) -> Result<Self, String> {
         let formatter = anchor(image, b"StyleRefinement")?;
         let fields = Self::fields(image, formatter)?;
         let at = |field: &[u8]| {
@@ -3433,6 +3456,7 @@ mod tests {
         }
         pins.pin("layout.font_family_offset", l.font_family.map(Offset));
         pins.pin("raster.source", raster.source.map(|at| Address(at - image.base)));
+        pins.pin("raster.object_fit_offset", raster.object_fit.map(Offset));
         pins.pin("widgets.switch_size", Size(builders.switch_size));
         pins.pin("widgets.button_size", Size(builders.button_size));
         drop(pins);

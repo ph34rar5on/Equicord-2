@@ -1,7 +1,11 @@
+import { updateMessage } from "@api/MessageUpdater";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { mediaHoverBlur } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
+
+const hoverBlur = mediaHoverBlur?.() ?? false;
 
 const settings = definePluginSettings({
     blurAmount: {
@@ -37,53 +41,59 @@ function getIgnoredChannelIds(): Set<string> {
     return out;
 }
 
-function shouldBlur(channel?: Record<string, any>): boolean {
-    if (!channel) return false;
-    const id = typeof channel.id === "string" ? channel.id : "";
-    const parentId = typeof channel.parent_id === "string" ? channel.parent_id : "";
-    const isNsfw = Boolean(channel.nsfw || (parentId && ChannelStore.getChannel(parentId)?.nsfw));
-    if (!isNsfw && !settings.store.blurAllChannels) return false;
-    const ignored = getIgnoredChannelIds();
-    return (!id || !ignored.has(id)) && (!parentId || !ignored.has(parentId));
-}
-
-function spoilerAttachments(msg: Record<string, any>) {
-    if (getBlurPx() <= 0 || !msg || !Array.isArray(msg.attachments) || msg.attachments.length === 0) return;
-    const channelId = typeof msg.channel_id === "string" ? msg.channel_id : "";
-    if (!channelId) return;
-    const channel = ChannelStore.getChannel(channelId);
-    if (!shouldBlur(channel)) return;
-
-    let changed = false;
-    const attachments = msg.attachments.map((att: Record<string, any>) => {
-        if (!att || typeof att.filename !== "string" || att.filename.startsWith("SPOILER_")) return att;
-        const ct = typeof att.content_type === "string" ? att.content_type : "";
-        const isMedia = ct.startsWith("image/") || ct.startsWith("video/") || /\.(?:png|jpe?g|gif|webp|avif|mp4|mov|webm)$/i.test(att.filename);
-        if (!isMedia) return att;
-        changed = true;
-        return { ...att, filename: `SPOILER_${att.filename}` };
-    });
-
-    if (changed) {
-        return { ...msg, attachments };
+function spoilerAttachments(msg: Record<string, any>, forwarded = false): Record<string, any> | undefined {
+    if (!msg || hoverBlur) return;
+    if (!forwarded) {
+        const id = msg.channel_id;
+        if (!id || getBlurPx() <= 0) return;
+        const channel = ChannelStore.getChannel(id);
+        const parent = channel?.parent_id;
+        if (!settings.store.blurAllChannels && !channel?.nsfw && !(parent && ChannelStore.getChannel(parent)?.nsfw)) return;
+        const ignored = getIgnoredChannelIds();
+        if (ignored.has(id) || (parent && ignored.has(parent))) return;
     }
+    const patch: Record<string, any> = {};
+    if (Array.isArray(msg.attachments)) {
+        for (const [index, att] of msg.attachments.entries()) {
+            if (typeof att?.filename !== "string" || att.filename.startsWith("SPOILER_")) continue;
+            if (!/^(image|video)\//i.test(att.content_type ?? "") && !/\.(?:a?png|jpe?g|jfif|gif|webp|avif|heic|heif|bmp|mp4|mov|webm|m4v|mkv)$/i.test(att.filename)) continue;
+            patch.attachments ??= [...msg.attachments];
+            patch.attachments[index] = { ...att, filename: `SPOILER_${att.filename}` };
+        }
+    }
+    if (Array.isArray(msg.message_snapshots)) {
+        for (const [index, snapshot] of msg.message_snapshots.entries()) {
+            const inner = spoilerAttachments(snapshot?.message, true);
+            if (!inner) continue;
+            patch.message_snapshots ??= [...msg.message_snapshots];
+            patch.message_snapshots[index] = { ...snapshot, message: { ...snapshot.message, ...inner } };
+        }
+    }
+    if (patch.attachments || patch.message_snapshots) return patch;
 }
 
 definePlugin({
     name: "BlurNSFW",
-    description: "Blur attachments in NSFW channels until hovered",
+    description: hoverBlur ? "Blur attachments in NSFW channels until hovered" : "Obscure media in NSFW channels until clicked",
     tags: ["Privacy", "Appearance"],
     authors: [Devs.Ven],
     isVencord: true,
     isModified: true,
     settings,
 
+    renderMessageAccessory({ message, channelId, messageId }) {
+        const patch = spoilerAttachments(message);
+        if (patch) updateMessage(channelId, messageId, patch);
+    },
+
     gatewayBefore: {
         MESSAGE_CREATE(data: Record<string, any>) {
-            return spoilerAttachments(data);
+            const patch = spoilerAttachments(data);
+            if (patch) return { ...data, ...patch };
         },
         MESSAGE_UPDATE(data: Record<string, any>) {
-            return spoilerAttachments(data);
+            const patch = spoilerAttachments(data);
+            if (patch) return { ...data, ...patch };
         },
     },
 });

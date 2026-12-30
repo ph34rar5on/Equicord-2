@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -8,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::api::gateway;
-use crate::api::settings_model::tests::LOCK;
+use crate::api::settings_model::tests::{Home, swap_store};
 
 /// Wire-level result of passing a Gateway op-0 JSON frame through `api::gateway::inbound()`.
 #[derive(Debug)]
@@ -31,7 +30,8 @@ static MIRROR_OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Runs the real multi-threaded `equicord-js` worker loop and calls the exact same
 /// `api::gateway::inbound()` and `api::gateway::local()` entrypoints that Phoenix's hooks call.
 struct PhoenixMirror {
-    home: PathBuf,
+    home: Home,
+    previous_settings: BTreeMap<String, Value>,
     worker: Option<JoinHandle<()>>,
     seq: AtomicU64,
     next_id: AtomicU64,
@@ -41,23 +41,13 @@ struct PhoenixMirror {
     client_channels: HashMap<String, Value>,
     client_messages: HashMap<String, Vec<Value>>,
     loaded_plugins: Vec<String>,
-    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl PhoenixMirror {
     fn start(configure: impl FnOnce()) -> PhoenixMirror {
-        let lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        let home = std::env::temp_dir().join(format!(
-            "eq-mirror-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&home);
-        // SAFETY: the test holds LOCK, so no other test uses the variable.
-        unsafe { std::env::set_var("EQUICORD_HOME", &home) };
+        let home = Home::new("mirror");
+        let mut previous_settings = BTreeMap::new();
+        swap_store(&mut previous_settings);
 
         // Configure plugin settings before starting plugins (just like loading settings.json at boot).
         configure();
@@ -173,7 +163,7 @@ impl PhoenixMirror {
             client_channels: HashMap::new(),
             client_messages: HashMap::new(),
             loaded_plugins,
-            _lock: lock,
+            previous_settings,
         }
     }
 
@@ -446,10 +436,9 @@ impl Drop for PhoenixMirror {
             let _ = worker.join();
         }
         for name in &self.loaded_plugins {
-            settings_model::set(&format!("plugins.{name}.enabled"), false);
             plugins::unregister(name);
         }
-        let _ = std::fs::remove_dir_all(&self.home);
+        swap_store(&mut self.previous_settings);
     }
 }
 
@@ -550,14 +539,13 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
         }),
     );
     assert!(!ready.dropped);
-    // NoNitroUpsell + ILoveSpam + CleanChannelName + DisableCameras + ShowSongName ALL succeeded on READY!
     assert_eq!(mirror.client_user["premium_type"], 2);
     assert_eq!(ready.data()["users"][0]["flags"], 0);
     assert_eq!(mirror.client_channels["1001"]["name"], "general-chat");
     assert_eq!(ready.data()["guilds"][0]["voice_states"][0]["self_video"], false);
     assert_eq!(
         ready.data()["guilds"][0]["presences"][0]["activities"][0]["state"],
-        "Stairway to Heaven"
+        "Led Zeppelin"
     );
 
     // BetterSessions polled GET /auth/sessions on READY and notified the new session!
@@ -592,10 +580,9 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
     );
     assert!(kw_frame.dropped);
 
-    // Rich normal message with image + YouTube embed + blocked sticker:
-    // First message triggers Dearrow prefetch, second sees cached Dearrow + FixImagesQuality + StickerBlocker!
+    let first_id = 900_000_000_000_000_001_u64;
     let rich_msg = json!({
-        "id": "m_rich_1",
+        "id": first_id.to_string(),
         "channel_id": "1001",
         "guild_id": "g1",
         "author": { "id": "400", "username": "Charlie", "bot": false },
@@ -618,6 +605,9 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
         "sticker_items": [{ "id": "666", "name": "Bad" }, { "id": "777", "name": "Good" }]
     });
     let _ = mirror.dispatch("MESSAGE_CREATE", rich_msg.clone());
+    let entries = crate::plugin_api::extensions::visible_for_slot("message_accessory");
+    crate::plugin_api::message_accessories::resolve(1001, first_id, entries, || None);
+    mirror.sync();
     let mut rich_msg_2 = rich_msg;
     let rich_msg_2_id: u64 = 900_000_000_000_000_002;
     rich_msg_2["id"] = json!(rich_msg_2_id.to_string());
@@ -690,12 +680,11 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
     assert_eq!(dm3.data()["flags"], 0);
 
     // 4. Outgoing 3-stage Phoenix send pipeline with multiple plugins composing simultaneously!
-    // Reply to Charlie (m_rich_1, unlisted in NoReplyMention) with TextReplace + ClearURLs:
     let sent = mirror
         .send_message(
             "1001",
             "brb check https://example.com/page?utm_source=ads&keep=1",
-            Some("m_rich_1"),
+            Some(&first_id.to_string()),
         )
         .expect("message should send");
     assert_eq!(sent["content"], "be right back check https://example.com/page?keep=1");
@@ -825,22 +814,4 @@ fn phoenix_mirror_all_55_plugins_coexist_in_full_discord_session() {
     );
     assert!(!log.contains("failed"), "plugin failure during mirror session:\n{log}");
     assert!(!log.contains("Error"), "JS error during mirror session:\n{log}");
-
-    // Clean up modified settings so subsequent tests see clean defaults.
-    settings_model::put("plugins.TextReplace.stringRules", json!([]));
-    settings_model::put("plugins.BlockKeywords.blockedWords", json!(""));
-    settings_model::set("plugins.BlockKeywords.useRegex", false);
-    settings_model::put(
-        "plugins.NoReplyMention.userList",
-        json!("1234567890123445,1234567890123445"),
-    );
-    settings_model::put("plugins.InviteDefaults.inviteDuration", json!(604800));
-    settings_model::put("plugins.InviteDefaults.maxUses", json!(0));
-    settings_model::set("plugins.InviteDefaults.temporaryMembership", false);
-    settings_model::put("plugins.AnonymiseFileNames.method", json!(0));
-    settings_model::put("plugins.StickerBlocker.blockedStickers", json!(""));
-    settings_model::set("plugins.StickerBlocker.showMessage", false);
-    settings_model::set("plugins.FixImagesQuality.originalImagesInChat", false);
-    settings_model::set("plugins.BetterSessions.backgroundCheck", false);
-    settings_model::put("plugins.CustomCommands.tagsList", json!({}));
 }

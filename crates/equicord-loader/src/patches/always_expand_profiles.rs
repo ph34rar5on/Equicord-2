@@ -5,6 +5,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::api::settings_model;
+use crate::components::gpui::Gpui;
+use crate::plugin_api::{extensions, notifications};
+use crate::plugins::natives;
 use crate::utils::arguments::forwards;
 use crate::utils::flow::{self, Value};
 use crate::utils::hook::Hook;
@@ -29,6 +32,11 @@ const RETURNING_CALLS: Callees = Callees {
     reach: Reach::FirstReturn,
     ..Callees::DIRECT_AND_SLOT_CALLS
 };
+
+pub fn targets(image: &Image) -> Result<Targets, String> {
+    // Once hooked, the opener no longer starts the way locate expects.
+    TARGETS.get().map_or_else(|| locate(image), |targets| Ok(*targets))
+}
 
 pub fn locate(image: &Image) -> Result<Targets, String> {
     let openers: Vec<Vec<usize>> = image
@@ -165,6 +173,21 @@ pub fn install(image: &Image) -> String {
         return refusal;
     }
     let _ = TARGETS.set(targets);
+    natives::register("openUserProfile", |args| {
+        let user = args[0]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .filter(|&id| extensions::is_snowflake(id))
+            .ok_or("openUserProfile: argument 1 is not a Discord id")?;
+        Ok(serde_json::Value::Bool(notifications::run_on_app(move |app| {
+            let window = Gpui::main_window() as *mut c_void;
+            if !window.is_null() {
+                super::open_channel::update_workspace(app, |workspace, cx| {
+                    open_profile(workspace, user, [0; 2], window, cx);
+                });
+            }
+        })))
+    });
     // SAFETY: the opener takes the four arguments the detour forwards and returns nothing.
     match unsafe { Hook::install_all(&[(targets.popout, popout_detour as *const () as usize, &POPOUT_TRAMP)]) } {
         Ok(()) => format!(

@@ -1,25 +1,7 @@
 import { definePluginSettings } from "@api/Settings";
-import { registerStyle } from "@api/Styles";
 import { EquicordDevs } from "@utils/constants";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
-
-const STYLE_ID = "limitless-screenshare";
-const STYLE_CSS = `
-.vc-limitlessScreenshare-settings-card {
-    white-space: nowrap;
-    text-wrap-mode: nowrap;
-}
-.vc-limitlessScreenshare-settings-preset-label {
-    padding-left: 0.5em;
-}
-.vc-limitlessScreenshare-settings-flex-input > div:first-child > div > div > div {
-    --custom-text-input-height: 2em;
-    width: 5em;
-}
-`;
-
-let removeStyle: (() => void) | null = null;
 
 const MIN_FPS = 1;
 const MIN_RESOLUTION = 3;
@@ -61,6 +43,10 @@ function setPresets(isResolution: boolean, next: Preset[]): void {
     else settings.store.fpss = sorted;
 }
 
+function parsePreset(value: string) {
+    return /^\d+$/.test(value) ? Number(value) : NaN;
+}
+
 function renderPresetEditor(isResolution: boolean): Equicord.UiNode {
     const list = getPresets(isResolution);
     const prefix = isResolution ? "res" : "fps";
@@ -68,8 +54,13 @@ function renderPresetEditor(isResolution: boolean): Equicord.UiNode {
     const min = isResolution ? MIN_RESOLUTION : MIN_FPS;
     const suffix = isResolution ? "p" : "fps";
 
+    const parsed = parsePreset(pending);
     const rows: Equicord.UiNode[] = list.map((preset, index) => ({
         type: "row",
+        align: "center",
+        padding: 8,
+        border: true,
+        radius: 8,
         gap: 6,
         children: [
             { type: "text", text: preset.label, size: 13, weight: 600 },
@@ -81,7 +72,7 @@ function renderPresetEditor(isResolution: boolean): Equicord.UiNode {
                 icon: "icons/Trash.svg",
                 variant: "danger_secondary",
                 size: "small",
-                disabled: preset.label === "Source",
+                disabled: preset.value === 0,
                 action: `del:${index}`,
             },
         ],
@@ -89,6 +80,11 @@ function renderPresetEditor(isResolution: boolean): Equicord.UiNode {
 
     rows.push({
         type: "row",
+        width: 180,
+        align: "center",
+        padding: 8,
+        border: true,
+        radius: 8,
         gap: 6,
         children: [
             {
@@ -106,14 +102,16 @@ function renderPresetEditor(isResolution: boolean): Equicord.UiNode {
                 icon: "icons/PlusSmall.svg",
                 variant: "primary",
                 size: "small",
+                disabled: !Number.isSafeInteger(parsed) || parsed < min || parsed > 0xffffffff,
                 action: "add",
             },
         ],
     });
 
     return {
-        type: "stack",
-        gap: 6,
+        type: "row",
+        wrap: true,
+        gap: 8,
         children: rows,
     };
 }
@@ -123,35 +121,28 @@ function handlePresetAction(isResolution: boolean, action: string, value?: strin
     const suffix = isResolution ? "p" : "fps";
 
     if (action === "input") {
-        const cleaned = (value ?? "").replace(/\D/g, "");
-        if (isResolution) pendingResInput = cleaned;
-        else pendingFpsInput = cleaned;
+        if (isResolution) pendingResInput = value ?? "";
+        else pendingFpsInput = value ?? "";
         return;
     }
 
     if (action === "add") {
         const raw = isResolution ? pendingResInput : pendingFpsInput;
-        const parsed = parseInt(raw, 10);
-        if (!Number.isFinite(parsed) || parsed < min) {
-            showToast?.(`Value must be >= ${min}${suffix}`, "warning");
+        const parsed = parsePreset(raw);
+        if (!Number.isSafeInteger(parsed) || parsed < min || parsed > 0xffffffff) {
+            showToast?.(`Enter a whole number between ${min} and 4294967295.`, "warning");
             return;
         }
         const list = getPresets(isResolution);
-        if (list.some(p => p.value === parsed)) {
-            showToast?.(`Preset ${parsed}${suffix} already exists.`, "info");
-            return;
-        }
         setPresets(isResolution, [...list, { label: `${parsed}${suffix}`, value: parsed }]);
-        if (isResolution) pendingResInput = "";
-        else pendingFpsInput = "";
         return;
     }
 
     if (action.startsWith("del:")) {
-        const index = parseInt(action.slice(4), 10);
+        const target = Number(action.slice(4));
         const list = getPresets(isResolution);
-        if (index >= 0 && index < list.length && list[index].label !== "Source") {
-            setPresets(isResolution, list.filter((_, i) => i !== index));
+        if (list[target]?.value > 0) {
+            setPresets(isResolution, list.filter((_, i) => i !== target));
         }
     }
 }
@@ -189,11 +180,6 @@ const settings = definePluginSettings({
         description: "Round resolution to the nearest 10p",
         default: false,
         type: OptionType.BOOLEAN,
-        onChange(enabled: boolean) {
-            if (enabled && settings.store.maxResolution % 10 !== 0) {
-                settings.store.maxResolution = Math.max(10, Math.round(settings.store.maxResolution / 10) * 10);
-            }
-        },
     },
     resolutions: {
         type: OptionType.CUSTOM,
@@ -211,16 +197,11 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "LimitlessScreenshare",
-    description: "Adds a slider for screenshare resolution and fps.",
+    description: "Manage screenshare resolution and FPS presets.",
     tags: ["Utility", "Voice"],
     authors: [EquicordDevs.KawaiianPizza],
     settings,
-    start() {
-        removeStyle = registerStyle(STYLE_ID, STYLE_CSS);
-    },
     stop() {
-        removeStyle?.();
-        removeStyle = null;
         pendingFpsInput = "";
         pendingResInput = "";
     },

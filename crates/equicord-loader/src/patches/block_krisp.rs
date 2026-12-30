@@ -98,11 +98,15 @@ fn krisp_entry(image: &Image, functions: std::collections::BTreeSet<usize>) -> R
 
 extern "C-unwind" fn krisp_init_detour(working_dir: *const c_void, log_cb: *const c_void, log_level: i32) -> i32 {
     if settings_model::get_or("plugins.BlockKrisp.enabled", false) {
+        crate::log("BlockKrisp: blocked krispGlobalInit");
         return 1;
     }
     let orig = KRISP_INIT_TRAMP.load(Ordering::Acquire);
+    // SAFETY: the hook publishes the three-argument krispGlobalInit trampoline before entry.
     let f: extern "C-unwind" fn(*const c_void, *const c_void, i32) -> i32 = unsafe { std::mem::transmute(orig) };
-    f(working_dir, log_cb, log_level)
+    let result = f(working_dir, log_cb, log_level);
+    crate::log(&format!("krispGlobalInit returned {result}"));
+    result
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -164,6 +168,28 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn krisp_init_reports_blocking_separately_from_native_results() {
+        extern "C-unwind" fn init(_: *const c_void, _: *const c_void, level: i32) -> i32 {
+            level
+        }
+
+        let home = settings_model::tests::Home::new("krisp-init");
+        let key = "plugins.BlockKrisp.enabled";
+        KRISP_INIT_TRAMP.store(init as *const () as usize, Ordering::Release);
+        for (blocked, result, expected) in [(false, 0, 0), (false, 17, 17), (true, 42, 1)] {
+            settings_model::set(key, blocked);
+            assert_eq!(krisp_init_detour(std::ptr::null(), std::ptr::null(), result), expected);
+        }
+        settings_model::remove(key);
+        KRISP_INIT_TRAMP.store(0, Ordering::Release);
+        let log = std::fs::read_to_string(home.join("equicord.log")).unwrap();
+        assert!(log.contains("krispGlobalInit returned 0"));
+        assert!(log.contains("krispGlobalInit returned 17"));
+        assert!(log.contains("BlockKrisp: blocked krispGlobalInit"));
+        assert!(!log.contains("krispGlobalInit returned 42"));
+    }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]

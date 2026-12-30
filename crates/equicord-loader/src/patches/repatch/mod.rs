@@ -32,6 +32,15 @@ pub enum Patched {
     Already,
 }
 
+#[cfg(windows)]
+fn installed_in(running: &Path, lib: &Path) -> bool {
+    lib.parent()
+        .is_some_and(|dir| dir.as_os_str().eq_ignore_ascii_case(running.as_os_str()))
+        && lib
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("version.dll"))
+}
+
 pub fn start(lib: Result<PathBuf, &'static str>) -> String {
     let lib = match lib {
         Ok(lib) => lib,
@@ -41,6 +50,10 @@ pub fn start(lib: Result<PathBuf, &'static str>) -> String {
     else {
         return "repatch: Phoenix does not run from a phoenix-<version> folder, its updates are not watched".to_owned();
     };
+    #[cfg(windows)]
+    if !installed_in(&running, &lib) {
+        return "repatch: one-time launch, leaving Phoenix updates untouched".to_owned();
+    }
     let record = root.join("install-state").join("phoenix.toml");
     let watched = format!("repatch: watching {}", record.display());
     std::thread::spawn(move || {
@@ -123,6 +136,16 @@ mod tests {
         std::fs::create_dir_all(root.join("phoenix-2.0.1")).unwrap();
         std::fs::write(root.join("install-state/phoenix.toml"), record).unwrap();
         root
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_an_installed_loader_follows_windows_updates() {
+        let running = Path::new(r"C:\DiscordPTB\phoenix-2.0.1");
+        assert!(installed_in(running, &running.join("VERSION.dll")));
+        assert!(!installed_in(running, &running.join("equicord.dll")));
+        assert!(!installed_in(running, Path::new(r"C:\build\version.dll")));
+        assert!(!installed_in(running, Path::new(r"C:\build\equicord.dll")));
     }
 
     #[test]

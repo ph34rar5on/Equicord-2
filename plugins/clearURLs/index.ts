@@ -44,7 +44,7 @@ function createRules(data: ClearUrlsData) {
         if (!urlPattern) continue;
         rules.push({
             urlPattern,
-            rules: provider.rules?.flatMap(compile),
+            rules: provider.rules?.flatMap(rule => compile(`^(?:${rule})$`)),
             rawRules: provider.rawRules?.flatMap(compile),
             exceptions: provider.exceptions?.flatMap(compile),
         });

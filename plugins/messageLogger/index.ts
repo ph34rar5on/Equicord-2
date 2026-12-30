@@ -1,12 +1,24 @@
-import { addContextMenuItem, updateContextMenuItem } from "@api/ContextMenu";
+import { refreshLocale, t } from "./i18n";
+import { messageBody, spans } from "./format";
+import { addContextMenuItem } from "@api/ContextMenu";
+import { pickJson, saveJson } from "@api/Files";
+import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
+import { addMessagePopoverButton, removeMessagePopoverButton } from "@api/MessagePopover";
 import { updateMessage } from "@api/MessageUpdater";
-import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
+import { showNotification } from "@api/Notifications";
+import { RestAPI } from "@api/RestAPI";
+import * as Storage from "@api/Storage";
+import { ChannelStore, GuildStore, SelectedChannelStore, MessageStore, UserStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
 import { Devs, EquicordDevs } from "@utils/constants";
-import { openModal } from "@utils/modal";
-import { getDebugInfo } from "@utils/native";
-import definePlugin, { OptionType } from "@utils/types";
+import { confirmAction, openModal } from "@utils/modal";
+import { reactorAvatar } from "@utils/reactionUsers";
+import { showToast } from "@utils/native";
+import definePlugin from "@utils/types";
+import { buildViewSegments, createMessageDiff, type DiffPart } from "./diff";
+import { logKey, type LoggedAttachment, type LoggedEntry } from "./search";
+import { BLOCKED_EXTS, createSettings } from "./settings";
+import { formatTimestamp, openViewer, receivePreview, type LogFilter } from "./viewer";
 
 const EPHEMERAL = 64;
 const ADMINISTRATOR = 1n << 3n;
@@ -17,371 +29,6 @@ const VC_SUPPORT_CATEGORY_ID = "1108135649699180705";
 const SUPPORT_CHANNEL_ID = "1297590739911573585";
 const MAX_CACHE = 2000;
 
-const TEXT_DELETE_CSS = `.messagelogger-deleted, .messagelogger-deleted * { color: var(--status-danger, #f04747) !important; }`;
-const OVERLAY_DELETE_CSS = `.messagelogger-deleted { background-color: rgba(242, 63, 66, 0.15) !important; }`;
-
-interface DiffPart {
-    type: "added" | "removed" | "unchanged";
-    text: string;
-}
-
-type TokenKind = "word" | "space" | "punct" | "atomic";
-
-interface Token {
-    text: string;
-    kind: TokenKind;
-}
-
-interface TokenOp<T> {
-    type: DiffPart["type"];
-    token: T;
-}
-
-type Segment =
-    | { kind: "unchanged"; tokens: Token[] }
-    | { kind: "edit"; removed: Token[]; added: Token[]; refined?: DiffPart[] };
-
-const DISCORD_TOKEN_RE = /<(?:a?:\w+:\d+|(?:@!?|@&|#)\d+|t:-?\d+(?::[tTdDfFR])?|\/[\w -]+:\d+|id:[\w-]+)>/uy;
-const URL_RE = /https?:\/\/[^\s<>]+/uy;
-const KEYCAP_RE = /[0-9#*]\uFE0F?\u20E3/uy;
-const WORD_RE = /[\p{L}\p{N}_][\p{L}\p{N}_\p{M}]*(?:['’][\p{L}\p{N}_][\p{L}\p{N}_\p{M}]*)*/uy;
-const SPACE_RE = /\r?\n|[^\S\r\n]+/uy;
-const NON_ASCII_RE = /[^\p{L}\p{N}_\s\x00-\x7F]+/uy;
-const PUNCT_RE = /^\p{P}+$/u;
-const MAX_DP_CELLS = 250_000;
-
-const GRAPHEME_SEGMENTER: { segment(text: string): Iterable<{ segment: string }> } | null =
-    typeof (globalThis as any).Intl?.Segmenter === "function"
-        ? new (globalThis as any).Intl.Segmenter(undefined, { granularity: "grapheme" })
-        : null;
-
-function splitGraphemes(text: string): string[] {
-    if (GRAPHEME_SEGMENTER) {
-        return Array.from(GRAPHEME_SEGMENTER.segment(text), s => s.segment);
-    }
-    return Array.from(text);
-}
-
-function hasUnmatchedClose(str: string, open: string, close: string): boolean {
-    let depth = 0;
-    for (let i = 0; i < str.length; i++) {
-        if (str[i] === open) depth++;
-        else if (str[i] === close) depth--;
-    }
-    return depth < 0;
-}
-
-function trimUrl(url: string): string {
-    let end = url.length;
-    while (end > 0) {
-        const ch = url[end - 1];
-        if (".,!?;:'\"".includes(ch)) {
-            end--;
-        } else if (ch === ")" && hasUnmatchedClose(url.slice(0, end), "(", ")")) {
-            end--;
-        } else if (ch === "]" && hasUnmatchedClose(url.slice(0, end), "[", "]")) {
-            end--;
-        } else {
-            break;
-        }
-    }
-    return url.slice(0, end);
-}
-
-function tokenizeMessage(text: string): Token[] {
-    const tokens: Token[] = [];
-    let i = 0;
-
-    while (i < text.length) {
-        if (text[i] === "<") {
-            DISCORD_TOKEN_RE.lastIndex = i;
-            const match = DISCORD_TOKEN_RE.exec(text);
-            if (match) {
-                tokens.push({ text: match[0], kind: "atomic" });
-                i += match[0].length;
-                continue;
-            }
-        }
-
-        if (text[i] === "h") {
-            URL_RE.lastIndex = i;
-            const match = URL_RE.exec(text);
-            if (match) {
-                const url = trimUrl(match[0]);
-                if (url.length > url.indexOf("://") + 3) {
-                    tokens.push({ text: url, kind: "atomic" });
-                    i += url.length;
-                    continue;
-                }
-            }
-        }
-
-        KEYCAP_RE.lastIndex = i;
-        const keycap = KEYCAP_RE.exec(text);
-        if (keycap) {
-            tokens.push({ text: keycap[0], kind: "atomic" });
-            i += keycap[0].length;
-            continue;
-        }
-
-        WORD_RE.lastIndex = i;
-        const word = WORD_RE.exec(text);
-        if (word) {
-            tokens.push({ text: word[0], kind: "word" });
-            i += word[0].length;
-            continue;
-        }
-
-        SPACE_RE.lastIndex = i;
-        const space = SPACE_RE.exec(text);
-        if (space) {
-            tokens.push({ text: space[0], kind: "space" });
-            i += space[0].length;
-            continue;
-        }
-
-        if (text.charCodeAt(i) < 128) {
-            tokens.push({ text: text[i], kind: "punct" });
-            i++;
-            continue;
-        }
-
-        NON_ASCII_RE.lastIndex = i;
-        const nonAscii = NON_ASCII_RE.exec(text);
-        if (nonAscii) {
-            for (const segment of splitGraphemes(nonAscii[0])) {
-                tokens.push({ text: segment, kind: PUNCT_RE.test(segment) ? "punct" : "atomic" });
-            }
-            i += nonAscii[0].length;
-            continue;
-        }
-
-        tokens.push({ text: text[i], kind: "punct" });
-        i++;
-    }
-
-    return tokens;
-}
-
-function tokenWeight(token: Token): number {
-    if (token.kind === "space" || token.kind === "punct") return 1;
-    return Math.max(16, token.text.length * 4);
-}
-
-function diffSequence<T>(
-    oldItems: T[],
-    newItems: T[],
-    getKey: (item: T) => string,
-    getWeight?: (item: T) => number,
-): TokenOp<T>[] {
-    let prefix = 0;
-    const minLen = Math.min(oldItems.length, newItems.length);
-    while (prefix < minLen && getKey(oldItems[prefix]) === getKey(newItems[prefix])) {
-        prefix++;
-    }
-
-    let suffix = 0;
-    while (
-        suffix < minLen - prefix &&
-        getKey(oldItems[oldItems.length - 1 - suffix]) === getKey(newItems[newItems.length - 1 - suffix])
-    ) {
-        suffix++;
-    }
-
-    const ops: TokenOp<T>[] = [];
-    for (let k = 0; k < prefix; k++) {
-        ops.push({ type: "unchanged", token: oldItems[k] });
-    }
-
-    const oldMid = oldItems.slice(prefix, oldItems.length - suffix);
-    const newMid = newItems.slice(prefix, newItems.length - suffix);
-    const n = oldMid.length;
-    const m = newMid.length;
-
-    if (n === 0 || m === 0 || n * m > MAX_DP_CELLS) {
-        for (const token of oldMid) ops.push({ type: "removed", token });
-        for (const token of newMid) ops.push({ type: "added", token });
-    } else {
-        const cols = m + 1;
-        const dp = new Int32Array((n + 1) * cols);
-
-        for (let i = 1; i <= n; i++) {
-            const oldKey = getKey(oldMid[i - 1]);
-            const weight = getWeight ? getWeight(oldMid[i - 1]) : 1;
-            const row = i * cols;
-            const prevRow = (i - 1) * cols;
-
-            for (let j = 1; j <= m; j++) {
-                if (oldKey === getKey(newMid[j - 1])) {
-                    dp[row + j] = dp[prevRow + j - 1] + weight;
-                } else {
-                    const up = dp[prevRow + j];
-                    const left = dp[row + j - 1];
-                    dp[row + j] = up >= left ? up : left;
-                }
-            }
-        }
-
-        const midOps: TokenOp<T>[] = [];
-        let i = n;
-        let j = m;
-
-        while (i > 0 || j > 0) {
-            if (i > 0 && j > 0 && getKey(oldMid[i - 1]) === getKey(newMid[j - 1])) {
-                midOps.push({ type: "unchanged", token: oldMid[i - 1] });
-                i--;
-                j--;
-            } else if (j > 0 && (i === 0 || dp[i * cols + (j - 1)] >= dp[(i - 1) * cols + j])) {
-                midOps.push({ type: "added", token: newMid[j - 1] });
-                j--;
-            } else {
-                midOps.push({ type: "removed", token: oldMid[i - 1] });
-                i--;
-            }
-        }
-
-        for (let k = midOps.length - 1; k >= 0; k--) {
-            ops.push(midOps[k]);
-        }
-    }
-
-    for (let k = oldItems.length - suffix; k < oldItems.length; k++) {
-        ops.push({ type: "unchanged", token: oldItems[k] });
-    }
-
-    return ops;
-}
-
-function pushPart(parts: DiffPart[], type: DiffPart["type"], text: string): void {
-    if (!text) return;
-    const last = parts[parts.length - 1];
-    if (last && last.type === type) {
-        last.text += text;
-    } else {
-        parts.push({ type, text });
-    }
-}
-
-function joinTokens(tokens: Token[]): string {
-    return tokens.map(t => t.text).join("");
-}
-
-function refineEdit(removed: Token[], added: Token[]): DiffPart[] | undefined {
-    if (!removed.length || !added.length) return undefined;
-    if (
-        removed.some(t => t.kind === "space" || t.kind === "atomic") ||
-        added.some(t => t.kind === "space" || t.kind === "atomic")
-    ) {
-        return undefined;
-    }
-    if (!removed.some(t => t.kind === "word") || !added.some(t => t.kind === "word")) {
-        return undefined;
-    }
-
-    const oldGraphemes = splitGraphemes(joinTokens(removed));
-    const newGraphemes = splitGraphemes(joinTokens(added));
-    const ops = diffSequence(oldGraphemes, newGraphemes, s => s);
-
-    let kept = 0;
-    const parts: DiffPart[] = [];
-    for (const op of ops) {
-        if (op.type === "unchanged") kept++;
-        pushPart(parts, op.type, op.token);
-    }
-
-    return kept * 2 > Math.max(oldGraphemes.length, newGraphemes.length) ? parts : undefined;
-}
-
-function isCollapsibleSpace(tokens: Token[]): boolean {
-    return tokens.every(t => t.kind === "space" && !t.text.includes("\n"));
-}
-
-function createMessageDiff(previousContent: string, currentContent: string): DiffPart[] {
-    if (previousContent === currentContent) {
-        return previousContent ? [{ type: "unchanged", text: previousContent }] : [];
-    }
-
-    const ops = diffSequence(tokenizeMessage(previousContent), tokenizeMessage(currentContent), t => t.text, tokenWeight);
-    const segments: Segment[] = [];
-
-    for (const op of ops) {
-        const last = segments[segments.length - 1];
-        if (op.type === "unchanged") {
-            if (last?.kind === "unchanged") {
-                last.tokens.push(op.token);
-            } else {
-                segments.push({ kind: "unchanged", tokens: [op.token] });
-            }
-        } else if (last?.kind === "edit") {
-            if (op.type === "removed") last.removed.push(op.token);
-            else last.added.push(op.token);
-        } else {
-            segments.push({
-                kind: "edit",
-                removed: op.type === "removed" ? [op.token] : [],
-                added: op.type === "added" ? [op.token] : [],
-            });
-        }
-    }
-
-    for (const seg of segments) {
-        if (seg.kind === "edit") {
-            seg.refined = refineEdit(seg.removed, seg.added);
-        }
-    }
-
-    const merged: Segment[] = [];
-    for (const seg of segments) {
-        const prev = merged[merged.length - 1];
-        const prevEdit = merged[merged.length - 2];
-        if (
-            seg.kind === "edit" &&
-            !seg.refined &&
-            prev?.kind === "unchanged" &&
-            isCollapsibleSpace(prev.tokens) &&
-            prevEdit?.kind === "edit" &&
-            !prevEdit.refined
-        ) {
-            merged.pop();
-            prevEdit.removed.push(...prev.tokens, ...seg.removed);
-            prevEdit.added.push(...prev.tokens, ...seg.added);
-            continue;
-        }
-        merged.push(seg);
-    }
-
-    const result: DiffPart[] = [];
-    for (const seg of merged) {
-        if (seg.kind === "unchanged") {
-            pushPart(result, "unchanged", joinTokens(seg.tokens));
-        } else if (seg.refined) {
-            for (const part of seg.refined) {
-                pushPart(result, part.type, part.text);
-            }
-        } else {
-            pushPart(result, "removed", joinTokens(seg.removed));
-            pushPart(result, "added", joinTokens(seg.added));
-        }
-    }
-
-    return result;
-}
-
-function buildViewSegments(diffParts: DiffPart[], view: "original" | "updated"): DiffPart[] {
-    const segments: DiffPart[] = [];
-    for (const part of diffParts) {
-        if ((view === "original" && part.type === "added") || (view === "updated" && part.type === "removed")) {
-            continue;
-        }
-        const last = segments[segments.length - 1];
-        if (last && last.type === part.type) {
-            last.text += part.text;
-        } else {
-            segments.push({ ...part });
-        }
-    }
-    return segments;
-}
 
 interface EditEntry {
     content: string;
@@ -393,12 +40,20 @@ interface CachedMessage {
     channelId: string;
     guildId?: string;
     authorId?: string;
+    avatar?: string | null;
+    displayName?: string | null;
     authorBot: boolean;
+    author: string;
+    webhookId?: string;
+    mentionsMe: boolean;
+    embedFlags: ReturnType<typeof embedFlags>;
     flags: number;
     content: string;
     timestamp: number;
     firstEditTimestamp: number;
     deleted: boolean;
+    replyTo?: string;
+    previewDeleted?: boolean;
     highlightHidden: boolean;
     history: EditEntry[];
     attachments: any[];
@@ -419,121 +74,41 @@ const channels = new Map<string, ChannelMeta>();
 const selfRolesByGuild = new Map<string, Set<string>>();
 const disabledDiffMessages = new Set<string>();
 
-function applyDeleteStyle(): void {
-    removeStyle?.();
-    removeStyle = registerStyle(
-        "ml-delete-style",
-        settings.store.deleteStyle === "overlay" ? OVERLAY_DELETE_CSS : TEXT_DELETE_CSS,
-    );
-    refreshAllLoggedRows();
-}
+// Phoenix measures the italic deleted-reference label by advance width.
+// During cached redraws the chat document is absent from the selector path.
+// Match the two keyed wrappers around the anonymous div instead. Exclude
+// indexed children, including the toolbar actions.
+const REPLY_OVERHANG_CSS = `
+#el[data-native-key] > div:not([id]) > #el[data-native-key]:not(:nth-child(odd)):not(:nth-child(even)) {
+    padding-right: 2px;
+}`;
 
 function refreshAllLoggedRows(): void {
+    for (const anchor of restored.keys()) refreshMessageAccessories(anchor);
     for (const entry of cache.values()) {
-        if (doesHaveHistory(entry)) {
+        if (doesHaveHistory(entry) || entry.previewDeleted) {
             syncRowVisuals(entry);
         }
     }
 }
 
-const settings = definePluginSettings({
-    deleteStyle: {
-        type: OptionType.SELECT,
-        description: "The style of deleted messages",
-        default: "text",
-        options: [
-            { label: "Red text", value: "text", default: true },
-            { label: "Red overlay", value: "overlay" },
-        ],
-        onChange: () => applyDeleteStyle(),
+const settings = createSettings({
+    accountId: () => selfId,
+    count: () => getLogs().length,
+    clear: () => saveLogs([]),
+    refreshAllLoggedRows, openExceptions, openLogsModal,
+    refreshRestoration() {
+        if (!settings.store.saveMessages || !settings.store.logDeletes) {
+            const anchors = [...restored.keys()];
+            resetPages();
+            for (const id of anchors) refreshMessageAccessories(id);
+            return;
+        }
+        const channel = getActiveChannelId();
+        if (channel) schedulePage(channel);
     },
-    logDeletes: {
-        type: OptionType.BOOLEAN,
-        description: "Whether to log deleted messages",
-        default: true,
-    },
-    collapseDeleted: {
-        type: OptionType.BOOLEAN,
-        description: "Whether to collapse deleted messages, similar to blocked messages",
-        default: false,
-        restartNeeded: true,
-        onChange: () => refreshAllLoggedRows(),
-    },
-    logEdits: {
-        type: OptionType.BOOLEAN,
-        description: "Whether to log edited messages",
-        default: true,
-    },
-    logDeletedAttachments: {
-        type: OptionType.BOOLEAN,
-        description: "Whether to log deleted attachments",
-        default: true,
-        restartNeeded: true,
-    },
-    inlineEdits: {
-        type: OptionType.BOOLEAN,
-        description: "Whether to display edit history as part of message content",
-        default: true,
-        onChange: () => refreshAllLoggedRows(),
-    },
-    ignoreBots: {
-        type: OptionType.BOOLEAN,
-        description: "Whether to ignore messages by bots",
-        default: true,
-    },
-    ignoreSelf: {
-        type: OptionType.BOOLEAN,
-        description: "Whether to ignore messages by yourself",
-        default: false,
-    },
-    ignoreSelfEdits: {
-        type: OptionType.BOOLEAN,
-        description: "Whether to ignore edits by yourself",
-        default: false,
-        disabled() { return this.store.ignoreSelf; },
-    },
-    ignoreUsers: {
-        type: OptionType.STRING,
-        description: "Comma-separated list of user IDs to ignore",
-        default: "",
-        multiline: true,
-    },
-    ignoreChannels: {
-        type: OptionType.STRING,
-        description: "Comma-separated list of channel IDs to ignore",
-        default: "",
-        multiline: true,
-    },
-    ignoreGuilds: {
-        type: OptionType.STRING,
-        description: "Comma-separated list of guild IDs to ignore",
-        default: "",
-        multiline: true,
-    },
-    showEditDiffs: {
-        type: OptionType.BOOLEAN,
-        description: "Show visual differences between edited message versions",
-        default: false,
-        onChange: (value: boolean) => {
-            if (!value && settings.store.separatedDiffs) {
-                settings.store.separatedDiffs = false;
-            }
-            refreshAllLoggedRows();
-        },
-    },
-    separatedDiffs: {
-        type: OptionType.BOOLEAN,
-        description: "Separate addition and removals in diffs for a more readable differential",
-        default: false,
-        onChange: () => refreshAllLoggedRows(),
-        disabled() { return !this.store.showEditDiffs; },
-    },
+    handleImportLogs, handleExportLogs, files,
 });
-
-function hasId(list: string, id: string | undefined): boolean {
-    if (!list || !id) return false;
-    return list.split(",").some(item => item.trim() === id);
-}
 
 function getSelfId(): string | null {
     return selfId ?? (typeof UserStore.getCurrentUser()?.id === "string" ? UserStore.getCurrentUser()!.id : null);
@@ -625,11 +200,6 @@ function canManageMessagesInChannel(channelId: string, myId: string): boolean {
     return (perms & MANAGE_MESSAGES) !== 0n;
 }
 
-function isMleEnabled(): boolean {
-    const enabled = getDebugInfo?.()?.enabledPlugins;
-    return Array.isArray(enabled) && enabled.includes("MessageLoggerEnhanced");
-}
-
 function recordChannel(ch: Record<string, any>, guildId?: string): void {
     if (!ch || typeof ch.id !== "string") return;
     channels.set(ch.id, {
@@ -648,10 +218,22 @@ function getChannelMeta(channelId: string): ChannelMeta {
     };
 }
 
+function replyTarget(message: { type?: number; message_reference?: { type?: number; message_id?: string }; referenced_message?: { id?: string } | null } | undefined): string | undefined {
+    if (message?.message_reference?.type === 1 || (message?.type != null && message.type !== 19)) return;
+    return message?.message_reference?.message_id ?? message?.referenced_message?.id;
+}
+
 function putCached(msg: CachedMessage): void {
-    if (!cache.has(msg.id) && cache.size >= MAX_CACHE) {
+    const limit = Math.max(0, Math.floor(settings.store.cacheLimit));
+    while (limit > 0 && !cache.has(msg.id) && cache.size >= limit) {
         const oldest = cache.keys().next().value;
-        if (oldest !== undefined) cache.delete(oldest);
+        if (oldest === undefined) break;
+        disabledDiffMessages.delete(oldest);
+        cache.delete(oldest);
+    }
+    if (msg.replyTo && msg.previewDeleted === undefined) {
+        const original = cache.get(msg.replyTo);
+        msg.previewDeleted = Boolean(original?.deleted && !original.highlightHidden);
     }
     cache.set(msg.id, msg);
 }
@@ -674,14 +256,21 @@ function getOrHydrateCached(channelId: string, messageId: string, guildId?: stri
     const entry: CachedMessage = {
         id: messageId,
         channelId,
+        replyTo: replyTarget(fromStore),
+        avatar: fromStore?.author?.avatar,
+        displayName: fromStore?.member?.nick ?? fromStore?.author?.global_name,
         guildId: guildId ?? (typeof fromStore?.guild_id === "string" ? fromStore.guild_id : undefined),
         authorId: typeof fromStore?.author?.id === "string" ? fromStore.author.id : undefined,
+        author: String(fromStore?.author?.username ?? fromStore?.author?.id ?? "Unknown"),
+        webhookId: fromStore?.webhook_id,
+        mentionsMe: doesMentionMe(fromStore ?? {}),
+        embedFlags: embedFlags(fromStore?.embeds),
         authorBot: Boolean(fromStore?.author?.bot),
         flags: Number(fromStore?.flags) || 0,
         content: typeof fromStore?.content === "string" ? fromStore.content : "",
         timestamp: ts,
         firstEditTimestamp: firstEditTs,
-        deleted: false,
+        deleted: nativeHistory.get(messageId) === channelId,
         highlightHidden: false,
         history: [],
         attachments: Array.isArray(fromStore?.attachments) ? fromStore.attachments.slice() : [],
@@ -692,27 +281,32 @@ function getOrHydrateCached(channelId: string, messageId: string, guildId?: stri
 }
 
 function shouldIgnore(
-    msg: { authorId?: string; authorBot?: boolean; channelId: string; guildId?: string; flags?: number },
+    msg: CachedMessage,
     isEdit: boolean,
 ): boolean {
     if (isEdit ? !settings.store.logEdits : !settings.store.logDeletes) return true;
     if (((msg.flags ?? 0) & EPHEMERAL) === EPHEMERAL) return true;
-    if (settings.store.ignoreBots && msg.authorBot) return true;
 
     const myId = getSelfId();
     if (myId && settings.store.ignoreSelf && msg.authorId === myId) return true;
     if (myId && isEdit && settings.store.ignoreSelfEdits && msg.authorId === myId) return true;
-    if (hasId(settings.store.ignoreUsers, msg.authorId)) return true;
-
-    const meta = getChannelMeta(msg.channelId);
-    const guildId = msg.guildId ?? meta.guildId;
-    const parentId = meta.parentId;
-
-    if (hasId(settings.store.ignoreChannels, msg.channelId)) return true;
-    if (hasId(settings.store.ignoreChannels, parentId)) return true;
-    if (hasId(settings.store.ignoreGuilds, guildId)) return true;
+    const { parentId, guildId = msg.guildId } = getChannelMeta(msg.channelId);
+    const s = settings.store;
+    const denied = parseIdSet(s.blacklistedIds);
+    const ids = [msg.authorId, msg.channelId, parentId, guildId];
+    if (ids.some(id => id && denied.has(id))) return true;
+    const allowed = parseIdSet(s.whitelistedIds);
+    const authorAllowed = msg.authorId && allowed.has(msg.authorId);
+    if (!authorAllowed && ((s.ignoreBots && msg.authorBot) || (s.ignoreWebhooks && msg.webhookId))) return true;
     if (msg.authorId === VENBOT_USER_ID && parentId === VC_SUPPORT_CATEGORY_ID) return true;
     if (msg.authorId === EQUIBOT_USER_ID && msg.channelId === SUPPORT_CHANNEL_ID) return true;
+    if (ids.some(id => id && allowed.has(id))) return false;
+    if (s.alwaysLogCurrentChannel && msg.channelId === getActiveChannelId()) return false;
+    if (!guildId && s.alwaysLogDirectMessages) return false;
+    const muted = guildId ? mutedGuilds.get(guildId) : undefined;
+    if (muted && ((s.ignoreMutedGuilds && muted.muted)
+        || (s.ignoreMutedChannels && muted.channels.get(msg.channelId))
+        || (s.ignoreMutedCategories && parentId && muted.channels.get(parentId)))) return true;
 
     return false;
 }
@@ -727,9 +321,15 @@ interface StructuredEditLine {
     suffix: string;
 }
 
+function fragileMarkdown(content: string) {
+    return /\x60|\|\||\[[^\]]+\]\(|(?:^|\n)#{1,3} |\*[^*\n]+\*|~~.+?~~|\b_.+?_\b/.test(content);
+}
+
 function buildStructuredEditLines(entry: CachedMessage): StructuredEditLine[] {
-    if (!settings.store.inlineEdits || entry.history.length === 0) return [];
-    const diffActive = settings.store.showEditDiffs && !disabledDiffMessages.has(entry.id);
+    if (entry.history.length === 0) return [];
+    if (!settings.store.inlineEdits) return [{ segments: [], suffix: t("(edited)") }];
+    const diffActive = settings.store.showEditDiffs && !disabledDiffMessages.has(entry.id)
+        && !entry.history.some(edit => fragileMarkdown(edit.content)) && !fragileMarkdown(entry.content);
 
     if (diffActive && settings.store.separatedDiffs) {
         // Exact port of Original Equicord's aggregated separatedDiffs view:
@@ -739,7 +339,7 @@ function buildStructuredEditLines(entry: CachedMessage): StructuredEditLine[] {
         const updSegs = buildViewSegments(aggregated, "updated");
         const lines: StructuredEditLine[] = [];
         if (origSegs.length > 0) {
-            lines.push({ segments: origSegs, suffix: "(edited)" });
+            lines.push({ segments: origSegs, suffix: t("(edited)") });
         }
         if (updSegs.length > 0 && updSegs.some(s => s.type === "added")) {
             lines.push({ segments: updSegs, suffix: "" });
@@ -752,19 +352,39 @@ function buildStructuredEditLines(entry: CachedMessage): StructuredEditLine[] {
         if (diffActive && edit.content !== nextContent) {
             return {
                 segments: createMessageDiff(edit.content, nextContent),
-                suffix: "(edited)",
+                suffix: t("(edited)"),
             };
         }
         return {
             segments: [{ type: "unchanged", text: edit.content }],
-            suffix: "(edited)",
+            suffix: t("(edited)"),
         };
     });
 }
 
+// A preview represents the referenced message. It never adds history to the reply.
+function syncReplyPreviews(original: CachedMessage): void {
+    const highlight = original.deleted && !original.highlightHidden;
+    for (const reply of cache.values()) {
+        if (reply.replyTo !== original.id || reply.previewDeleted === highlight) continue;
+        reply.previewDeleted = highlight;
+        syncRowVisuals(reply);
+    }
+}
+
+let compactHistory = false;
+
+function refreshPresentation() {
+    const compact = Boolean(equicord.userSettings.getSetting("textAndImages", "messageDisplayCompact"));
+    if (refreshLocale() || compactHistory !== compact) {
+        compactHistory = compact;
+        refreshAllLoggedRows();
+    }
+}
+
 function syncRowVisuals(entry: CachedMessage): void {
     const hasHistory = doesHaveHistory(entry);
-    if (!hasHistory) {
+    if (!hasHistory && !entry.previewDeleted) {
         updateMessage(entry.channelId, entry.id, {
             __equicordClearMessageLogger: true,
         });
@@ -773,13 +393,16 @@ function syncRowVisuals(entry: CachedMessage): void {
     updateMessage(entry.channelId, entry.id, {
         __equicordMessageLogger: {
             deleted: entry.deleted,
+            replyPreviewDeleted: entry.replyTo ? Boolean(entry.previewDeleted) : null,
             deleteStyle: settings.store.deleteStyle,
             highlightHidden: entry.highlightHidden,
             collapsed: settings.store.collapseDeleted,
+            compact: compactHistory,
+            collapsedLabel: settings.store.collapseDeleted ? t("Deleted message \u00b7 Show") : null,
             hasHistory,
             diffDisabled: disabledDiffMessages.has(entry.id),
             showEditDiffs: settings.store.showEditDiffs,
-            editLines: buildStructuredEditLines(entry),
+            editLines: buildStructuredEditLines(entry).map(line => ({ ...line, segments: line.segments.flatMap(spans) })),
         },
     });
 }
@@ -794,6 +417,11 @@ function clearMessageHistory(entry: CachedMessage): void {
     disabledDiffMessages.delete(entry.id);
 
     if (wasDeleted) {
+        syncReplyPreviews(entry);
+        if (nativeHistory.has(entry.id)) {
+            removeNativeHistory(entry.id);
+            return;
+        }
         // Completely remove the deleted message from Phoenix's UI (matching Stable's mlDeleted dispatch).
         updateMessage(entry.channelId, entry.id, {
             __equicordHidden: true,
@@ -805,6 +433,7 @@ function clearMessageHistory(entry: CachedMessage): void {
             __equicordClearMessageLogger: true,
             attachments: entry.attachments,
         });
+        if (entry.previewDeleted) syncRowVisuals(entry);
     }
 }
 
@@ -817,7 +446,7 @@ function formatShortTime(ms: number): string {
     return `${hh}:${mm}:${ss}`;
 }
 
-function openHistoryModal(entry: CachedMessage): void {
+function openHistoryModal(entry: Pick<CachedMessage, "content" | "firstEditTimestamp" | "history">): void {
     if (entry.history.length === 0) return;
 
     const timestamps = [entry.firstEditTimestamp, ...entry.history.map(h => h.timestamp)];
@@ -827,24 +456,26 @@ function openHistoryModal(entry: CachedMessage): void {
 
     const buildView = () => {
         const currentContent = contents[currentTab] ?? "";
-        const compareTo = showDiff && currentTab !== contents.length - 1
+        const compareTo = showDiff && currentTab !== contents.length - 1 && !fragileMarkdown(currentContent) && !fragileMarkdown(entry.content)
             ? contents[contents.length - 1]
             : undefined;
 
         const parts: DiffPart[] = compareTo !== undefined && currentContent !== compareTo
             ? createMessageDiff(currentContent, compareTo)
-            : [{ type: "unchanged", text: currentContent || "(empty)" }];
+            : [{ type: "unchanged", text: currentContent || t("(empty)") }];
 
-        const contentRowChildren: Equicord.UiNode[] = parts.map(part => ({
-            type: "text",
-            text: part.text,
-            size: 15,
-            color: part.type === "added" ? "#85e89d" : part.type === "removed" ? "#f47068" : "text",
-        }));
+        const contentRowChildren = parts.map(part => messageBody(part.text,
+            part.type === "added" ? "theme:text-positive" : part.type === "removed" ? "theme:text-danger" : "theme:text-default", 15));
 
+        // Keep fenced code and spoiler boundaries intact when comparing revisions.
+        if (showDiff && compareTo === undefined && currentTab !== contents.length - 1 && currentContent !== entry.content) {
+            contentRowChildren.splice(0, contentRowChildren.length,
+                messageBody(currentContent, "theme:text-danger", 15),
+                messageBody(entry.content, "theme:text-positive", 15));
+        }
         const tabItems = timestamps.map((ts, idx) => ({
             id: String(idx),
-            label: idx === contents.length - 1 ? `${formatShortTime(ts)} (Current)` : formatShortTime(ts),
+            label: idx === contents.length - 1 ? t("{0} (Current)", formatShortTime(ts)) : formatShortTime(ts),
         }));
 
         const body: Equicord.UiNode = {
@@ -856,11 +487,11 @@ function openHistoryModal(entry: CachedMessage): void {
                     justify: "between",
                     align: "center",
                     children: [
-                        { type: "text", text: "Show Diff", size: 15, weight: 600, color: "text" },
+                        { type: "text", text: t("Show Diff"), size: 15, weight: 600, color: "theme:text-default" },
                         {
                             type: "button",
                             id: "ml-history-toggle-diff",
-                            label: showDiff ? "Diff: On" : "Diff: Off",
+                            label: showDiff ? t("Diff: On") : t("Diff: Off"),
                             variant: showDiff ? "primary" : "secondary",
                             size: "small",
                             action: "toggle-diff",
@@ -876,22 +507,14 @@ function openHistoryModal(entry: CachedMessage): void {
                 {
                     type: "scroll",
                     id: "ml-history-scroll",
-                    height: 260,
+                    height: 260, reservedHeight: 280,
                     paddingY: 8,
-                    children: [
-                        {
-                            type: "card",
-                            padding: 14,
-                            children: [
-                                {
-                                    type: "row",
-                                    wrap: true,
-                                    gap: 0,
-                                    children: contentRowChildren,
-                                },
-                            ],
-                        },
-                    ],
+                    children: [{
+                        type: compareTo === undefined ? "stack" : "row",
+                        wrap: true,
+                        gap: compareTo === undefined ? 8 : 0,
+                        children: contentRowChildren,
+                    }],
                 },
             ],
         };
@@ -901,7 +524,7 @@ function openHistoryModal(entry: CachedMessage): void {
 
     const initial = buildView();
     const modal = openModal({
-        title: "Message Edit History",
+        title: t("Message Edit History"),
         size: "lg",
         body: initial.body,
         onAction(action) {
@@ -922,46 +545,1055 @@ function openHistoryModal(entry: CachedMessage): void {
 }
 
 function handleMessageDelete(channelId: string, messageId: string, guildId?: string): boolean {
+    if (nativeHistory.get(messageId) === channelId) return true;
     const prev = getOrHydrateCached(channelId, messageId, guildId);
+    if (!prev.authorId && !prev.content && !prev.attachments.length) {
+        cache.delete(messageId);
+        return false;
+    }
     if (!shouldIgnore(prev, false)) {
+        if (prev.deleted) return true;
         prev.deleted = true;
+        // A cancelled delete keeps the actual Phoenix row. Remember ownership
+        // independently of the bounded edit cache, just like a replayed row.
+        if (prev.authorId && selfId && settings.store.saveMessages) nativeHistory.set(messageId, channelId);
+        if (prev.authorId) recordLog(prev, "deleted");
         for (const a of prev.attachments) {
             if (a?.id) prev.deletedAttachmentIds.add(String(a.id));
         }
         putCached(prev);
         syncRowVisuals(prev);
+        syncReplyPreviews(prev);
         return true; // keep message (drop delete)
     }
     cache.delete(messageId);
     return false;
 }
 
+let currentChannelId: string | null = null;
+
+type GuildMuteState = {
+    muted: boolean;
+    channels: Map<string, boolean>;
+};
+
+const mutedGuilds = new Map<string, GuildMuteState>();
+
+function isMutedEntry(entry: Record<string, any> | undefined): boolean {
+    if (!entry?.muted) return false;
+    const endTime = entry.mute_config?.end_time;
+    if (typeof endTime === "string" && endTime) {
+        const parsed = Date.parse(endTime);
+        if (Number.isFinite(parsed) && parsed <= Date.now()) return false;
+    }
+    return true;
+}
+
+function recordGuildMuteState(entry: Record<string, any>): void {
+    if (!entry || entry.guild_id == null) return;
+    const channels = new Map<string, boolean>();
+    if (Array.isArray(entry.channel_overrides)) {
+        for (const override of entry.channel_overrides) {
+            if (typeof override?.channel_id === "string") {
+                channels.set(override.channel_id, isMutedEntry(override));
+            }
+        }
+    }
+    mutedGuilds.set(String(entry.guild_id), { muted: isMutedEntry(entry), channels });
+}
+
+function getActiveChannelId(): string | null {
+    return SelectedChannelStore.getChannelId() || currentChannelId;
+}
+
+function parseIdSet(raw: string): Set<string> {
+    const out = new Set<string>();
+    for (const part of String(raw || "").split(",")) {
+        const s = part.trim();
+        if (s) out.add(s);
+    }
+    return out;
+}
+
+function toggleListId(listType: "blacklistedIds" | "whitelistedIds", id: string): void {
+    const opposite = listType === "blacklistedIds" ? "whitelistedIds" : "blacklistedIds";
+    const items = [...parseIdSet(settings.store[listType])];
+    const oppItems = [...parseIdSet(settings.store[opposite])];
+
+    const idx = items.indexOf(id);
+    if (idx !== -1) {
+        items.splice(idx, 1);
+        settings.store[listType] = items.join(",");
+        return;
+    }
+
+    const oppIdx = oppItems.indexOf(id);
+    if (oppIdx !== -1) {
+        oppItems.splice(oppIdx, 1);
+        settings.store[opposite] = oppItems.join(",");
+    }
+    items.push(id);
+    settings.store[listType] = items.join(",");
+}
+
+function listLabel(listType: "blacklistedIds" | "whitelistedIds", idType: "User" | "Server" | "Channel", id: string | undefined): string {
+    const list = listType === "blacklistedIds" ? t("Never log") : t("Always log");
+    if (!id) return t("{0} {1}", list, t(idType));
+    if (parseIdSet(settings.store[listType === "blacklistedIds" ? "whitelistedIds" : "blacklistedIds"]).has(id)) return t("Move {0} to {1}", t(idType), list);
+    return parseIdSet(settings.store[listType]).has(id) ? t("Remove {0} From {1}", t(idType), list) : t("{0} {1}", list, t(idType));
+}
+
+const initialized = new Set<string>();
+
+function archiveKey() {
+    return "history-" + selfId;
+}
+
+function activateArchive() {
+    if (!selfId || initialized.has(selfId)) return;
+    initialized.add(selfId);
+    const legacy = Storage.get<LoggedEntry[]>("loggedMessages", []);
+    if (Array.isArray(legacy) && legacy.length && !Storage.get("legacyOwner", "")) {
+        Storage.set(archiveKey(), legacy as unknown as Equicord.Json);
+        Storage.set("legacyOwner", selfId);
+        Storage.set("loggedMessages", []);
+    }
+    if (settings.store.clearLogsOnRestart) saveLogs([]);
+    else if (settings.store.timeBasedCleanupMinutes > 0) saveLogs(getLogs());
+}
+
+function archivedVersions(id: string, logs = getLogs()) {
+    return logs.filter(e => e.id === id && e.kind === "edited").map(e => {
+        if (e.before !== undefined && e.after !== undefined) return e;
+        const i = e.content.indexOf(" -> ");
+        return { ...e, before: i < 0 ? e.content : e.content.slice(0, i), after: i < 0 ? undefined : e.content.slice(i + 4) };
+    });
+}
+
+// A cached channel can open without a new history page. Record the rows Phoenix
+// actually renders so an archived deletion left in its disk cache cannot hide a gap.
+const renderedRows = new Map<string, Set<string>>();
+const restored = new Map<string, LoggedEntry[]>();
+const expanded = new Set<string>();
+
+function archivedAuthor(entry: LoggedEntry | CachedMessage) {
+    const id = entry.authorId;
+    const imported = "imported" in entry && entry.imported;
+    const guild = entry.guildId && !imported ? GuildStore.getGuild(entry.guildId) : undefined;
+    const member = id && guild?.members?.find((m: any) => (m.user?.id ?? m.user_id) === id);
+    const avatar = id && !imported
+        ? reactorAvatar({ id, username: entry.author, global_name: member?.nick ?? entry.displayName ?? undefined, avatar: entry.avatar ?? undefined }, 40)
+        : { type: "avatar" as const, name: entry.author, size: 40 };
+    let color = "theme:text-default";
+    let position = -1;
+    if (Array.isArray(member?.roles) && Array.isArray(guild?.roles)) {
+        for (const role of guild.roles) {
+            const value = role.colors?.primary_color || role.color;
+            if (!member.roles.includes(role.id) || role.position <= position || !Number.isInteger(value) || value <= 0 || value > 0xffffff) continue;
+            color = "#" + value.toString(16).padStart(6, "0");
+            position = role.position;
+        }
+    }
+    return { avatar, name: avatar.name, color };
+}
+
+function registerRestoredRows() {
+    registerHistoryAccessory("MessageLogger", "afterMessage");
+    registerHistoryAccessory("MessageLoggerLeading", "beforeMessage");
+}
+
+function registerHistoryAccessory(key: string, position: "beforeMessage" | "afterMessage") {
+    addMessageAccessory(key, ({ channelId, messageId }) => {
+        if (position === "afterMessage" && settings.store.saveMessages && messageId !== localAnchor?.id) {
+            let seen = renderedRows.get(channelId);
+            if (!seen) {
+                if (renderedRows.size >= 16) renderedRows.delete(renderedRows.keys().next().value!);
+                renderedRows.set(channelId, seen = new Set());
+            }
+            if (!seen.has(messageId)) {
+                if (seen.size >= 500) seen.delete(seen.values().next().value!);
+                seen.add(messageId);
+                schedulePage(channelId);
+            }
+        }
+        const rows = restored.get(messageId);
+        if (!rows || rows[0]?.channelId !== channelId || !settings.store.logDeletes) return null;
+        const visible = rows.filter(entry => (BigInt(entry.id) < BigInt(messageId)) === (position === "beforeMessage"));
+        if (!visible.length) return null;
+        const rowsById = new Map(rows.map(row => [row.id, row]));
+        const messages = visible.map((entry, index): Equicord.UiNode => {
+            const toggle = "toggle:" + messageId + ":" + entry.id;
+            if (settings.store.collapseDeleted && !expanded.has(entry.id)) {
+                return { type: "button", id: toggle, label: t("Deleted message · Show"), variant: "secondary", action: toggle };
+            }
+            const details = "details:" + messageId + ":" + entry.id;
+            const author = archivedAuthor(entry);
+            const previous = visible[index - 1];
+            const grouped = previous && entry.authorId && previous.authorId === entry.authorId && !entry.replyTo
+                && entry.timestamp && previous.timestamp && entry.timestamp - previous.timestamp < 5 * 60_000;
+            const time = formatTimestamp(entry.timestamp ?? entry.at).slice(-5);
+            const text = messageBody(entry.content || t("(attachment)"),
+                settings.store.deleteStyle === "text" ? "theme:text-danger" : "theme:text-default", 16);
+            const line: Equicord.UiNode[] = [];
+            if (!grouped || compactHistory) line.push({
+                type: "row", gap: 7, height: 20, children: [
+                    { type: "text", text: author.name, size: 15, weight: 600, color: author.color },
+                    { type: "text", text: time, size: 12, color: "theme:text-muted" },
+                ],
+            });
+            line.push(text);
+            if (settings.store.collapseDeleted) {
+                line.push({ type: "button", id: toggle, label: t("Collapse"), action: toggle, size: "small", variant: "secondary" });
+            }
+            const body: Equicord.UiNode = {
+                type: "row", align: "start", gap: 12, action: details,
+                children: [
+                    ...(!compactHistory ? [grouped ? { type: "stack" as const, width: 40, children: [] } : author.avatar] : []),
+                    { type: "stack", gap: 0, flexGrow: 1, children: line },
+                ],
+            };
+            const rows: Equicord.UiNode[] = [];
+            if (entry.replyTo && !entry.imported) {
+                const parent = rowsById.get(entry.replyTo) ?? cache.get(entry.replyTo);
+                const live = parent ? undefined : MessageStore.getMessage(channelId, entry.replyTo);
+                const profile = parent ? archivedAuthor(parent) : undefined;
+                const name = profile?.name ?? live?.author?.global_name ?? live?.author?.username;
+                const preview: string | undefined = parent?.content ?? live?.content;
+                const avatar = profile?.avatar ?? (live?.author?.id ? reactorAvatar(live.author, 16) : undefined);
+                const deleted = rowsById.has(entry.replyTo) || (parent && "deleted" in parent && parent.deleted);
+                if (name && preview) rows.push({
+                    type: "row", gap: 5, children: [
+                        ...(!compactHistory ? [{
+                            type: "row" as const, width: 47, justify: "end" as const, children: [
+                                { type: "stack" as const, width: 28, height: 10, borderTop: true, borderLeft: true, borderColor: "theme:border-strong", children: [] },
+                            ],
+                        }] : []),
+                        ...(avatar ? [{ ...avatar, size: 16 }] : []),
+                        { type: "text", text: name, size: 14, weight: 600, color: profile?.color ?? "theme:text-default" },
+                        { type: "text", text: preview.replace(/\|\|[\s\S]*?\|\|/g, "•••").split("\n")[0].slice(0, 64), size: 14,
+                            color: deleted ? "theme:text-danger" : "theme:text-muted" },
+                    ],
+                });
+            }
+            rows.push(body);
+            return { type: "stack", gap: 0, paddingX: 12, paddingY: grouped ? 0 : 5,
+                background: settings.store.deleteStyle === "overlay" ? "theme:deleted" : undefined, children: rows };
+        });
+        return { type: "stack", gap: 0, children: messages };
+    }, position, event => {
+        const [action, anchor, id] = (event.action ?? "").split(":");
+        const row = restored.get(anchor)?.find(e => e.id === id);
+        if (!row) return;
+        if (action === "details") openLogsModal("message:" + id);
+        if (action === "toggle") {
+            if (!expanded.delete(id)) expanded.add(id);
+            refreshMessageAccessories(anchor);
+        }
+    });
+    cleanups.push(() => removeMessageAccessory(key));
+}
+const pendingPages = new Map<string, ReturnType<typeof setTimeout>>();
+
+// An empty history has no message view to host accessories. Only the selected
+// channel may own this ephemeral, client-only row. Its contents never enter the archive.
+let localAnchor: { channelId: string; id: string } | undefined;
+
+function removeLocalAnchor() {
+    if (!localAnchor) return;
+    const { channelId, id } = localAnchor;
+    try {
+        equicord.gateway.dispatch("MESSAGE_DELETE", { id, channel_id: channelId, __equicordLoggerCleanup: true });
+    } catch {
+        // The gateway can already be offline during plugin shutdown.
+        updateMessage(channelId, id, { __equicordHidden: true });
+    }
+    restored.delete(id);
+    localAnchor = undefined;
+}
+
+let mountingChannel: string | undefined;
+let mountTimer: ReturnType<typeof setTimeout> | undefined;
+
+function restoreSelection(channelId?: string | null) {
+    if (mountTimer !== undefined) clearTimeout(mountTimer);
+    mountTimer = undefined;
+    mountingChannel = undefined;
+    if (!channelId || !selfId || !settings.store.saveMessages) return;
+    // The page hook runs *before* Phoenix applies its history. A create sent
+    // during that first mount can be replaced by the incoming page while the
+    // plugin still considers the ID restored. Coalesce all initial events.
+    mountingChannel = channelId;
+    mountTimer = setTimeout(() => {
+        mountTimer = undefined;
+        mountingChannel = undefined;
+        if (getActiveChannelId() !== channelId || !settings.store.saveMessages) return;
+        restorePage(channelId, true);
+    }, 1500);
+}
+
+function schedulePage(channelId: string) {
+    if (!selfId || !channelId) return;
+    const timer = pendingPages.get(channelId);
+    if (timer !== undefined) clearTimeout(timer);
+    pendingPages.set(channelId, setTimeout(() => {
+        pendingPages.delete(channelId);
+        restorePage(channelId);
+    }, 80));
+}
+
+// Only restore messages captured on this account. Imported JSON must never supply
+// a user or a message ID to the native client. No REST request is made here.
+const nativeHistory = new Map<string, string>();
+const loadedPages = new Set<string>();
+
+function removeNativeHistory(id: string) {
+    const channelId = nativeHistory.get(id);
+    if (!channelId) return;
+    nativeHistory.delete(id);
+    renderedRows.get(channelId)?.delete(id);
+    cache.delete(id);
+    updateMessage(channelId, id, { __equicordClearMessageLogger: true });
+    try {
+        equicord.gateway.dispatch("MESSAGE_DELETE", { id, channel_id: channelId, __equicordLoggerCleanup: true });
+    } catch {
+        updateMessage(channelId, id, { __equicordHidden: true });
+    }
+}
+
+function restoreNativeMessage(log: LoggedEntry, group: LoggedEntry[]) {
+    if (nativeHistory.has(log.id)) return true;
+    if (log.imported || !log.authorId || !log.content || !/^\d{17,20}$/.test(log.id)
+        || !/^\d{17,20}$/.test(log.authorId) || !log.timestamp) return false;
+    const { channelId, id } = log;
+    const user = UserStore.getUser(log.authorId);
+    const self = UserStore.getCurrentUser();
+    const profile = user ?? (self?.id === log.authorId ? self : undefined);
+    const original = log.replyTo && (cache.get(log.replyTo) ?? MessageStore.getMessage(channelId, log.replyTo));
+    const reference = log.replyTo ? { message_id: log.replyTo, channel_id: channelId, guild_id: log.guildId } : undefined;
+    const versions = settings.store.logEdits ? archivedVersions(id, group) : [];
+    const message = {
+        id, channel_id: channelId, guild_id: log.guildId,
+        author: {
+            id: log.authorId, username: profile?.username ?? log.author,
+            global_name: log.displayName ?? profile?.globalName ?? null,
+            avatar: log.avatar ?? profile?.avatar ?? null,
+            discriminator: "0",
+        },
+        type: reference ? 19 : 0, message_reference: reference,
+        referenced_message: original && "authorId" in original ? {
+            id: log.replyTo, channel_id: channelId, content: original.content,
+            timestamp: new Date(original.timestamp).toISOString(), type: 0,
+            author: { id: original.authorId, username: original.author, avatar: original.avatar ?? null, discriminator: "0" },
+            attachments: [], embeds: [], mentions: [], mention_roles: [], pinned: false, tts: false, mention_everyone: false,
+        } : original || undefined,
+        content: log.content, timestamp: new Date(log.timestamp).toISOString(),
+        edited_timestamp: versions.length ? new Date(versions[versions.length - 1].at).toISOString() : null,
+        attachments: [], embeds: [], components: [], mentions: [], mention_roles: [],
+        pinned: false, tts: false, mention_everyone: false, flags: 1 << 12, // suppress notifications
+    };
+    try {
+        equicord.gateway.dispatch("MESSAGE_CREATE", message);
+    } catch {
+        return false;
+    }
+    nativeHistory.set(id, channelId);
+    // Suppress notification delivery during creation, then restore the original badge.
+    if (!log.silent) {
+        try {
+            equicord.gateway.dispatch("MESSAGE_UPDATE", { id, channel_id: channelId, flags: 0 });
+        } catch { /* Keep the silent badge if the local update is unavailable. */ }
+    }
+    const entry = getOrHydrateCached(channelId, id, log.guildId);
+    Object.assign(entry, {
+        content: log.content, authorId: log.authorId, author: log.author, timestamp: log.timestamp,
+        avatar: message.author.avatar, displayName: message.author.global_name, deleted: true, replyTo: log.replyTo,
+        previewDeleted: Boolean(log.replyTo && cache.get(log.replyTo)?.deleted),
+        firstEditTimestamp: versions[0]?.at ?? log.timestamp,
+        history: versions.map(v => ({ content: v.before!, timestamp: v.at })),
+    });
+    syncRowVisuals(entry);
+    return true;
+}
+
+function restorePage(channelId: string, retry = false) {
+    if (mountingChannel === channelId) return;
+    const logs = settings.store.saveMessages ? getLogs().filter(e => e.channelId === channelId) : [];
+    const deletions = new Set(logs.filter(log => log.kind === "deleted").map(log => log.id));
+    const groups = new Map<string, LoggedEntry[]>();
+    for (const log of logs) {
+        const group = groups.get(log.id) ?? [];
+        group.push(log);
+        groups.set(log.id, group);
+    }
+    const live = MessageStore.getMessages(channelId, 500);
+    const rendered = renderedRows.get(channelId);
+    // Channel selection can fire before the first history page. An empty cache
+    // is not evidence that the channel has no newer messages.
+    const lastId = ChannelStore.getChannel(channelId)?.last_message_id;
+    const knownLast = typeof lastId === "string" && /^\d+$/.test(lastId);
+    if (!live.length && !rendered?.size && !loadedPages.has(channelId) && !(retry && knownLast)) return;
+    const candidates = new Set(live.map(m => String(m.id)));
+    for (const id of rendered ?? []) candidates.add(id);
+    for (const [id, channel] of nativeHistory) if (channel === channelId) candidates.add(id);
+    // Phoenix can paint persisted messages before replacing them with fetched
+    // history. A previous render is an anchor hint, not proof a deletion survived.
+    const ids = [...candidates].filter(id => id !== localAnchor?.id && /^\d+$/.test(id)
+        && (!deletions.has(id) || nativeHistory.has(id) || cache.get(id)?.deleted))
+        .sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
+    for (const [anchor, group] of restored) {
+        if (group[0]?.channelId !== channelId) continue;
+        restored.delete(anchor);
+        refreshMessageAccessories(anchor);
+    }
+    if (settings.store.logDeletes && (channelId === getActiveChannelId() || rendered?.size)) {
+        const present = new Set(ids);
+        const missing = logs.filter(log => log.kind === "deleted" && !present.has(log.id));
+        missing.sort((a, b) => a.id.length - b.id.length || a.id.localeCompare(b.id));
+        // Phoenix appends local creates even if the snowflake predates the page.
+        // Only replay the chronological tail. Place gaps at their anchors below.
+        const pageEnd = ids.length ? BigInt(ids[ids.length - 1]) : 0n;
+        // Discord can leave last_message_id pointing at a deleted message.
+        // A tombstone is not a live row and must not block the whole saved tail.
+        const newest = knownLast && !deletions.has(lastId) && BigInt(lastId) > pageEnd ? BigInt(lastId) : pageEnd;
+        for (const log of missing.slice(-48)) {
+            if (!/^\d+$/.test(log.id) || BigInt(log.id) <= newest) continue;
+            if (restoreNativeMessage(log, groups.get(log.id)!)) ids.push(log.id);
+        }
+        ids.sort((a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0));
+    }
+    if (!ids.length && knownLast && !deletions.has(lastId)) return;
+    const emptyHistory = !ids.length && settings.store.logDeletes && deletions.size > 0 && channelId === getActiveChannelId();
+    if (localAnchor?.channelId === channelId && !emptyHistory) removeLocalAnchor();
+    if (emptyHistory) {
+        if (localAnchor && localAnchor.channelId !== channelId) removeLocalAnchor();
+        if (!localAnchor) {
+            const row = equicord.messages.sendBotMessage(channelId, { content: t("Message Logs"), flags: EPHEMERAL });
+            localAnchor = { channelId, id: row.id };
+        }
+        ids.push(localAnchor.id);
+    }
+    if (!ids.length) return;
+    for (const message of live) {
+        const target = replyTarget(message);
+        if (!target) continue;
+        const reply = getOrHydrateCached(channelId, message.id);
+        reply.replyTo = target;
+        const original = cache.get(target);
+        const highlight = Boolean(original?.deleted ?? (settings.store.logDeletes && deletions.has(target))) && !original?.highlightHidden;
+        if (reply.previewDeleted !== highlight) {
+            reply.previewDeleted = highlight;
+            syncRowVisuals(reply);
+        }
+    }
+    const present = new Set(ids);
+    const seen = new Set<string>();
+    for (const log of logs) {
+        if (!/^\d+$/.test(log.id) || seen.has(log.id)) continue;
+        if (present.has(log.id)) {
+            seen.add(log.id);
+            const entry = getOrHydrateCached(channelId, log.id, log.guildId);
+            if (entry.history.length === 0) {
+                const versions = settings.store.logEdits ? archivedVersions(log.id, groups.get(log.id)) : [];
+                entry.history = versions.map(v => ({ content: v.before!, timestamp: v.at }));
+                if (versions.length) entry.firstEditTimestamp = versions[0].timestamp ?? entry.timestamp;
+            }
+            if (settings.store.logDeletes && deletions.has(log.id)) entry.deleted = true;
+            if (doesHaveHistory(entry)) syncRowVisuals(entry);
+            continue;
+        }
+        if (log.kind !== "deleted") continue;
+        seen.add(log.id);
+        const value = BigInt(log.id);
+        let low = 0;
+        let high = ids.length;
+        while (low < high) {
+            const mid = (low + high) >>> 1;
+            if (BigInt(ids[mid]) < value) low = mid + 1;
+            else high = mid;
+        }
+        // A deletion older than the first loaded row belongs above that row.
+        const anchor = ids[Math.max(0, low - 1)];
+        if (low === ids.length && !rendered?.has(anchor) && channelId !== getActiveChannelId()) continue;
+        const rows = restored.get(anchor) ?? [];
+        rows.push(log);
+        restored.set(anchor, rows);
+    }
+    for (const [anchor, rows] of restored) {
+        if (rows[0]?.channelId !== channelId) continue;
+        rows.sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
+        refreshMessageAccessories(anchor);
+    }
+}
+
+function resetPages() {
+    removeLocalAnchor();
+    for (const id of nativeHistory.keys()) removeNativeHistory(id);
+    for (const timer of pendingPages.values()) clearTimeout(timer);
+    pendingPages.clear();
+    if (mountTimer !== undefined) clearTimeout(mountTimer);
+    mountTimer = undefined;
+    mountingChannel = undefined;
+    renderedRows.clear();
+    loadedPages.clear();
+    restored.clear();
+    expanded.clear();
+}
+
+// Batch gateway bursts into one write after the synchronous before-event hook returns.
+let pendingLogs: LoggedEntry[] | undefined;
+let writeTimer: ReturnType<typeof setTimeout> | undefined;
+
+function flushLogs() {
+    if (writeTimer !== undefined) clearTimeout(writeTimer);
+    writeTimer = undefined;
+    if (pendingLogs && selfId) Storage.set(archiveKey(), pendingLogs as unknown as Equicord.Json);
+    pendingLogs = undefined;
+}
+
+function getLogs(): LoggedEntry[] {
+    if (pendingLogs) return pendingLogs;
+    if (!selfId) return [];
+    const logs = Storage.get<LoggedEntry[]>(archiveKey(), []);
+    return Array.isArray(logs) ? logs : [];
+}
+
+function saveLogs(logs: LoggedEntry[]): void {
+    const limit = Math.max(0, Math.floor(settings.store.messageLimit));
+    let next = logs;
+
+    const cleanupMins = Number(settings.store.timeBasedCleanupMinutes) || 0;
+    if (cleanupMins > 0) {
+        const cutoff = Date.now() - cleanupMins * 60_000;
+        const activeCh = getActiveChannelId();
+        next = next.filter(e =>
+            !e.guildId
+            || (settings.store.preserveCurrentChannel && activeCh && e.channelId === activeCh)
+            || e.at >= cutoff,
+        );
+    }
+
+    if (limit > 0 && next.length > limit) {
+        next = next.slice(-limit);
+    }
+    if (!selfId) return;
+    pendingLogs = next;
+    writeTimer ??= setTimeout(flushLogs, 0);
+    if (nativeHistory.size) {
+        const keptIds = new Set(next.filter(row => row.kind === "deleted").map(row => row.id));
+        for (const id of nativeHistory.keys()) if (!keptIds.has(id)) removeNativeHistory(id);
+    }
+    if (!restored.size) return;
+    const kept = new Set(next.map(logKey));
+    for (const [anchor, rows] of restored) {
+        const remaining = rows.filter(e => kept.has(logKey(e)));
+        if (remaining.length === rows.length) continue;
+        if (remaining.length) restored.set(anchor, remaining);
+        else if (anchor === localAnchor?.id) removeLocalAnchor();
+        else restored.delete(anchor);
+        refreshMessageAccessories(anchor);
+    }
+}
+
+function filterAllowedAttachments(attachments: LoggedAttachment[]): LoggedAttachment[] {
+    if (!settings.store.saveImages || !attachments.length) return [];
+    const maxBytes = Math.max(0, Number(settings.store.attachmentSizeLimitInMegabytes) || 0) * 1024 * 1024;
+    const allowedExts = new Set(
+        String(settings.store.attachmentFileExtensions || "")
+            .split(",")
+            .map(s => s.trim().toLowerCase())
+            .filter(ext => ext && !BLOCKED_EXTS.has(ext)),
+    );
+    return attachments.filter(att => {
+        if (maxBytes > 0 && typeof att.size === "number" && att.size > maxBytes) return false;
+        const dot = att.filename.lastIndexOf(".");
+        const ext = dot >= 0 ? att.filename.slice(dot + 1).toLowerCase() : "";
+        return ext !== "" && allowedExts.has(ext);
+    });
+}
+
+function embedFlags(embeds: unknown) {
+    if (!Array.isArray(embeds) || !embeds.length) return {};
+    return {
+        hasEmbeds: true,
+        hasEmbedImage: embeds.some(e => e?.image || e?.thumbnail) || undefined,
+        hasEmbedVideo: embeds.some(e => e?.video) || undefined,
+    };
+}
+
+function confirmRemoval(messageId: string) {
+    const account = selfId;
+    confirmAction({
+        title: t("Permanently remove message history?"),
+        body: t("Delete all saved versions of this message from this device?"),
+        confirmText: t("Remove"),
+        onConfirm() { if (account === selfId) removePermanentLog(messageId); },
+    });
+}
+
+function removePermanentLog(messageId: string): void {
+    const logs = getLogs();
+    const next = logs.filter(e => e.id !== messageId);
+    if (next.length !== logs.length) saveLogs(next);
+    const entry = cache.get(messageId);
+    if (entry && doesHaveHistory(entry)) clearMessageHistory(entry);
+}
+
+function files(operation: Parameters<NonNullable<typeof equicord.native.messageLoggerFiles>>[1], url?: string) {
+    const limit = settings.store.attachmentSizeLimitInMegabytes * 1024 * 1024;
+    if (!selfId || !equicord.native.messageLoggerFiles?.(selfId, operation, url, limit)) {
+        showToast?.(t("Message Logger storage is unavailable."), "warning");
+    }
+}
+
+function recordLog(entry: CachedMessage, kind: LoggedEntry["kind"], after?: string) {
+    const ghostPing = kind === "deleted" && entry.mentionsMe && entry.authorId !== selfId;
+    if (ghostPing) showNotification({ title: t("Ghost ping"), body: t("{0} deleted a message mentioning you.", entry.author) });
+    if (!settings.store.saveMessages || !selfId) return;
+    const logs = pendingLogs ?? [...getLogs()];
+    if (kind === "deleted" && logs.some(e => e.id === entry.id && e.kind === kind)) return;
+    const attachments = entry.attachments.filter(a => !entry.deletedAttachmentIds.has(String(a.id))).map(a => ({
+        filename: String(a.filename ?? ""), url: a.url, contentType: a.content_type, size: a.size,
+    }));
+    if (kind === "deleted" && settings.store.logDeletedAttachments) {
+        for (const file of filterAllowedAttachments(attachments)) {
+            if (file.url) files("save", file.url);
+        }
+    }
+    logs.push({
+        id: entry.id, channelId: entry.channelId, guildId: entry.guildId,
+        channelName: ChannelStore.getChannel(entry.channelId)?.name ?? undefined,
+        guildName: entry.guildId ? GuildStore.getGuild(entry.guildId)?.name : undefined,
+        authorId: entry.authorId, author: entry.author, timestamp: entry.timestamp,
+        silent: Boolean(entry.flags & (1 << 12)),
+        avatar: entry.avatar, displayName: entry.displayName, replyTo: entry.replyTo,
+        kind, ghostPing, at: Date.now(), ...entry.embedFlags,
+        ...(attachments.length && settings.store.logDeletedAttachments ? { attachments } : {}),
+        ...(after === undefined ? { content: entry.content } : {
+            content: entry.content + " -> " + after, before: entry.content, after,
+        }),
+    });
+    saveLogs(logs);
+}
+
+function doesMentionMe(data: Record<string, any>): boolean {
+    const myId = getSelfId();
+    if (!myId) return false;
+    if (data?.author?.id === myId) return false;
+    if (data?.mention_everyone) return true;
+    if (Array.isArray(data?.mentions) && data.mentions.some((u: any) => String(u?.id ?? u) === myId)) {
+        return true;
+    }
+    const content = typeof data?.content === "string" ? data.content : "";
+    return content.includes(`<@${myId}>`) || content.includes(`<@!${myId}>`);
+}
+
+function openLogsModal(filter?: LogFilter): void {
+    openViewer({
+        options: settings.store, accountId: () => selfId, getLogs, saveLogs,
+        archivedVersions, files, handleImportLogs, openHistoryModal,
+    }, filter);
+}
+
+async function handleImportLogs(): Promise<void> {
+    try {
+        const account = selfId;
+        if (!account) return;
+        const raw = await pickJson();
+        if (account !== selfId) return;
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        const incoming: any[] = Array.isArray(parsed)
+            ? parsed
+            : Array.isArray(parsed?.messages)
+                ? parsed.messages
+                : [];
+        if (!incoming.length) {
+            showToast?.(t("No log entries found in selected JSON file."), "warning");
+            return;
+        }
+        const existing = [...getLogs()];
+        const existingKeys = new Set(existing.map(logKey));
+        let imported = 0;
+        for (const item of incoming) {
+            const msg = item?.message ?? item;
+            const id = String(msg?.id ?? item?.message_id ?? "");
+            if (!id || !(msg?.channelId ?? msg?.channel_id) || (Number(msg?.flags) & EPHEMERAL)) continue;
+            const entry: LoggedEntry = {
+                id,
+                channelId: String(msg?.channelId ?? msg?.channel_id ?? ""),
+                guildId: msg?.guildId ?? msg?.guild_id,
+                imported: true,
+                authorId: msg?.authorId ?? msg?.author?.id,
+                author: typeof msg?.author === "string" ? msg.author : String(msg?.author?.username ?? "unknown"),
+                content: String(msg?.content ?? ""),
+                kind: msg.kind === "edited" || item?.status === "EDITED" || (msg.deleted === false && msg.editHistory?.length) ? "edited" : "deleted",
+                ...embedFlags(msg?.embeds),
+                ...(msg?.hasEmbeds === true && { hasEmbeds: true, hasEmbedImage: msg.hasEmbedImage === true, hasEmbedVideo: msg.hasEmbedVideo === true }),
+                at: typeof msg.at === "number" ? msg.at : Date.parse(msg.edited_timestamp ?? msg.timestamp) || 0,
+                timestamp: typeof msg.timestamp === "number" ? msg.timestamp : Date.parse(msg.timestamp) || undefined,
+                ghostPing: msg.ghostPing === true || msg.ghostPinged === true || item.ghostPinged === true,
+                before: typeof msg.before === "string" ? msg.before : undefined,
+                after: typeof msg.after === "string" ? msg.after : undefined,
+                attachments: Array.isArray(msg.attachments)
+                    ? msg.attachments.filter((a: LoggedAttachment) => typeof a?.filename === "string").map((a: Record<string, unknown>) => ({
+                        filename: a.filename,
+                        contentType: typeof a.contentType === "string" ? a.contentType : String(a.content_type ?? ""),
+                        url: typeof a.url === "string" ? a.url : undefined,
+                        size: typeof a.size === "number" ? a.size : undefined,
+                    })) : undefined,
+            };
+            const versions = Array.isArray(msg.editHistory) ? msg.editHistory : [];
+            const records: LoggedEntry[] = [];
+            for (let i = 0; i < versions.length; i++) {
+                const version = versions[i];
+                const before = version?.content;
+                const after = versions[i + 1]?.content ?? entry.content;
+                if (typeof before !== "string" || typeof after !== "string" || before === after) continue;
+                records.push({
+                    ...entry, kind: "edited", ghostPing: false, before, after, content: before + " -> " + after,
+                    at: typeof version.timestamp === "number" ? version.timestamp : Date.parse(version.timestamp) || entry.at,
+                });
+            }
+            if (!records.length || entry.kind === "deleted") records.push(entry);
+            for (const record of records) {
+                const key = logKey(record);
+                if (existingKeys.has(key)) continue;
+                existing.push(record);
+                existingKeys.add(key);
+                imported++;
+            }
+        }
+        saveLogs(existing.sort((a, b) => a.at - b.at));
+        showToast?.(t("Imported {0} message log(s).", imported), "success");
+    } catch {
+        showToast?.(t("Failed to import logs: invalid JSON file."), "danger");
+    }
+}
+
+async function handleExportLogs(): Promise<void> {
+    const logs = getLogs();
+    const payload = JSON.stringify(logs, null, 2);
+    try {
+        const saved = await saveJson("message-logger-logs.json", payload);
+        if (saved) {
+            showToast?.(t("Exported {0} log(s) to JSON file.", logs.length), "success");
+            return;
+        }
+    } catch {
+        showToast?.(t("Could not export logs."), "danger");
+    }
+}
+
+function buildSubmenu(scopes: readonly ("server" | "channel" | "user")[], includeMessageActions = false, context?: Equicord.ContextMenuContext): Equicord.ContextMenuChildItem[] {
+    const items: Equicord.ContextMenuChildItem[] = [
+        {
+            id: "mle-open-logs",
+            label: t("Open Logs"),
+            onClick() {
+                openLogsModal("");
+            },
+        },
+    ];
+    if (scopes.includes("user")) {
+        items.push({
+            id: "mle-open-user-logs",
+            label: t("Open Logs For User"),
+            requires: "user",
+            onClick(event) {
+                openLogsModal(event.userId ? `user:${event.userId}` : "");
+            },
+        });
+    }
+    if (scopes.includes("server")) {
+        items.push({
+            id: "mle-open-server-logs",
+            label: t("Open Logs For Server"),
+            requires: "guild",
+            onClick(event) {
+                openLogsModal(event.guildId ? `server:${event.guildId}` : "");
+            },
+        });
+    }
+    if (scopes.includes("channel")) {
+        items.push({
+            id: "mle-open-channel-logs",
+            label: t("Open Logs For Channel"),
+            requires: "channel",
+            onClick(event) {
+                openLogsModal(event.channelId ? `channel:${event.channelId}` : "");
+            },
+        });
+    }
+
+    items.push({ type: "separator" });
+
+    if (scopes.includes("user")) {
+        items.push(
+            {
+                id: "mle-blacklist-user",
+                label: listLabel("blacklistedIds", "User", context?.userId),
+                requires: "user",
+                onClick(event) {
+                    if (!event.userId) return;
+                    toggleListId("blacklistedIds", event.userId);
+                },
+            },
+            {
+                id: "mle-whitelist-user",
+                label: listLabel("whitelistedIds", "User", context?.userId),
+                requires: "user",
+                onClick(event) {
+                    if (!event.userId) return;
+                    toggleListId("whitelistedIds", event.userId);
+                },
+            },
+        );
+    }
+    if (scopes.includes("server")) {
+        items.push(
+            {
+                id: "mle-blacklist-server",
+                label: listLabel("blacklistedIds", "Server", context?.guildId),
+                requires: "guild",
+                onClick(event) {
+                    if (!event.guildId) return;
+                    toggleListId("blacklistedIds", event.guildId);
+                },
+            },
+            {
+                id: "mle-whitelist-server",
+                label: listLabel("whitelistedIds", "Server", context?.guildId),
+                requires: "guild",
+                onClick(event) {
+                    if (!event.guildId) return;
+                    toggleListId("whitelistedIds", event.guildId);
+                },
+            },
+        );
+    }
+    if (scopes.includes("channel")) {
+        items.push(
+            {
+                id: "mle-blacklist-channel",
+                label: listLabel("blacklistedIds", "Channel", context?.channelId),
+                requires: "channel",
+                onClick(event) {
+                    if (!event.channelId) return;
+                    toggleListId("blacklistedIds", event.channelId);
+                },
+            },
+            {
+                id: "mle-whitelist-channel",
+                label: listLabel("whitelistedIds", "Channel", context?.channelId),
+                requires: "channel",
+                onClick(event) {
+                    if (!event.channelId) return;
+                    toggleListId("whitelistedIds", event.channelId);
+                },
+            },
+        );
+    }
+
+    if (includeMessageActions) {
+        const entry = context?.messageId ? cache.get(context.messageId) : undefined;
+        if (entry?.history.length) {
+            items.push({
+                id: "ml-view-edits", label: t("View edit history"), requires: "message-edits",
+                onClick() { openHistoryModal(entry); },
+            });
+            if (settings.store.showEditDiffs) items.push({
+                id: "ml-toggle-diff",
+                label: disabledDiffMessages.has(entry.id) ? t("Show differences") : t("Hide differences"),
+                requires: "message-diff",
+                onClick() {
+                    if (!disabledDiffMessages.delete(entry.id)) disabledDiffMessages.add(entry.id);
+                    syncRowVisuals(entry);
+                },
+            });
+        }
+        if (entry?.deleted) items.push({
+            id: "ml-toggle-style", label: entry.highlightHidden ? t("Show deleted highlight") : t("Hide deleted highlight"),
+            requires: "message-deleted",
+            onClick() {
+                entry.highlightHidden = !entry.highlightHidden;
+                syncRowVisuals(entry);
+                syncReplyPreviews(entry);
+            },
+        });
+        if (entry && doesHaveHistory(entry) && !settings.store.permanentlyRemoveLogByDefault) items.push({
+            id: "ml-remove-history", label: t("Clear history in chat"), requires: "message-history",
+            onClick() { clearMessageHistory(entry); },
+        });
+        items.push(
+            { type: "separator" },
+            {
+                id: "mle-remove-message",
+                label: context?.messageId && cache.get(context.messageId)?.deleted
+                    ? t("Remove Message (Permanent)")
+                    : t("Remove Message History (Permanent)"),
+                danger: true,
+                requires: "message-history",
+                onClick({ messageId }) {
+                    if (!messageId) return;
+                    confirmRemoval(messageId);
+                },
+            },
+        );
+        const msg = context?.channelId && context.messageId ? MessageStore.getMessage(context.channelId, context.messageId) : undefined;
+        const ownLiveMessage = context?.messageId && !cache.get(context.messageId)?.deleted && msg?.author?.id && msg.author.id === UserStore.getCurrentUser()?.id;
+        if (settings.store.hideMessageFromMessageLoggers && ownLiveMessage) {
+            items.push({
+                id: "mle-hide-from-loggers",
+                label: t("Delete and Replace Message"),
+                danger: true,
+                requires: "message",
+                onClick({ channelId, messageId }) {
+                    if (!channelId || !messageId) return;
+                    const owner = getSelfId();
+                    const content = settings.store.hideMessageFromMessageLoggersDeletedMessage.trim();
+                    if (!owner || !content) return;
+                    confirmAction({
+                        title: t("Delete and replace this message?"),
+                        body: t("This deletes the original and sends a new message. Other people may retain copies. Replacement: {0}", content),
+                        confirmText: t("Delete and replace"),
+                        async onConfirm() {
+                            if (owner !== getSelfId() || MessageStore.getMessage(channelId, messageId)?.author?.id !== owner) return;
+                            try {
+                                await RestAPI.del({ url: "/channels/" + channelId + "/messages/" + messageId });
+                            } catch {
+                                showToast?.(t("Could not delete the original message."), "danger");
+                                return;
+                            }
+                            if (owner !== getSelfId()) return;
+                            try {
+                                await RestAPI.post({
+                                    url: "/channels/" + channelId + "/messages",
+                                    body: { content, tts: false, nonce: messageId, allowed_mentions: { parse: [] } },
+                                });
+                            } catch {
+                                showToast?.(t("Original deleted. Could not send the replacement."), "danger");
+                            }
+                        },
+                    });
+                },
+            });
+        }
+    }
+    return items;
+}
+
+function openExceptions() {
+    let query = "";
+    const render = (): Equicord.UiNode => {
+        const children: Equicord.UiNode[] = [
+            { type: "text", text: t("Search by name or paste a user, channel or server ID. Exclusions take priority."), color: "theme:text-muted" },
+            { type: "input", id: "ml-search", action: "search", placeholder: t("Name or ID"), value: query },
+        ];
+        for (const list of ["whitelistedIds", "blacklistedIds"] as const) {
+            const label = list === "whitelistedIds" ? t("Always log") : t("Never log");
+            const ids = parseIdSet(settings.store[list]);
+            children.push({ type: "heading", title: label + " (" + ids.size + ")" });
+            if (/^\d{1,20}$/.test(query) && !ids.has(query)) {
+                children.push({ type: "button", id: "add-" + list, label: label + " " + query, action: list + ":" + query });
+            }
+            for (const id of ids) {
+                const name = UserStore.getUser(id)?.username ?? ChannelStore.getChannel(id)?.name ?? GuildStore.getGuild(id)?.name;
+                const text = name ? name + " (" + id + ")" : id;
+                if (!text.toLowerCase().includes(query.toLowerCase())) continue;
+                children.push({ type: "row", children: [
+                    { type: "text", text },
+                    { type: "button", id: list + "-" + id, label: t("Remove"), variant: "secondary", action: list + ":" + id },
+                ] });
+            }
+        }
+        return { type: "stack", gap: 12, children };
+    };
+    const modal = openModal({
+        title: t("Logging exceptions"),
+        body: render(),
+        onAction(action, value) {
+            const [list, id] = action.split(":");
+            if (action === "search") query = String(value ?? "").trim();
+            else if ((list === "whitelistedIds" || list === "blacklistedIds") && id) toggleListId(list, id);
+            modal.update({ body: render() });
+        },
+    });
+}
+
 definePlugin({
     name: "MessageLogger",
-    description: "Temporarily logs deleted and edited messages.",
-    authors: [Devs.rushii, Devs.Ven, Devs.AutumnVN, Devs.Nickyux, Devs.Kyuuhachi, Devs.sadan, EquicordDevs.justjxke, Devs.f3tch],
+    description: t("View deleted messages, edit history and ghost pings in chat and a searchable local archive."),
+    authors: [Devs.Aria, EquicordDevs.keircn, Devs.rushii, Devs.Ven, Devs.AutumnVN, Devs.Nickyux, Devs.Kyuuhachi, Devs.sadan, EquicordDevs.justjxke, Devs.f3tch, EquicordDevs.benjii],
     isVencord: true,
     isModified: true,
     tags: ["Chat", "Utility"],
     settings,
+
+    toolboxActions: {
+        "Message Logger"() {
+            openLogsModal();
+        },
+    },
+
+    headerBarButton: {
+        icon: "icons/PaperClock.svg",
+        render: () => settings.store.ShowLogsButton ? {
+            icon: "icons/PaperClock.svg",
+            label: t("Message Logs"),
+            tooltip: t("Open Logs"),
+            onClick() {
+                openLogsModal();
+            },
+        } : null,
+    },
+
+    contextMenus: {
+        "channel-context": (children, context) => {
+            children.push([{ id: "message-logger", label: t("Message Logger"), children: buildSubmenu(["server", "channel"], false, context) }]);
+        },
+        "thread-context": (children, context) => {
+            children.push([{ id: "message-logger", label: t("Message Logger"), children: buildSubmenu(["server", "channel"], false, context) }]);
+        },
+        "guild-context": (children, context) => {
+            children.push([{ id: "message-logger", label: t("Message Logger"), children: buildSubmenu(["server"], false, context) }]);
+        },
+        "user-context": (children, context) => {
+            children.push([{ id: "message-logger", label: t("Message Logger"), children: buildSubmenu(["user"], false, context) }]);
+        },
+        "gdm-context": (children, context) => {
+            children.push([{ id: "message-logger", label: t("Message Logger"), children: buildSubmenu(["channel"], false, context) }]);
+        },
+        message: (children, context) => {
+            children.push([{ id: "message-logger", label: t("Message Logger"), children: buildSubmenu(["user", "channel"], true, context) }]);
+        },
+    },
+
+    onBeforeRestRequest(req) {
+        if (req.method !== "GET") return;
+        const m = req.url.match(/^\/channels\/(\d+)\/messages(?:\?|$)/);
+        if (m && !/[?&]limit=1(?:&|$)/.test(req.url)) currentChannelId = m[1];
+    },
 
     messagePopoverButton: {
         icon: "icons/Clock.svg",
         render(message) {
             if (!doesHaveHistory(cache.get(message.id))) return null;
             return {
-                label: "Clear history",
+                label: t("Clear history"),
                 icon: "icons/Clock.svg",
                 onClick() {
                     const entry = cache.get(message.id);
                     if (!entry || !doesHaveHistory(entry)) return;
-                    clearMessageHistory(entry);
+                    if (settings.store.permanentlyRemoveLogByDefault) confirmRemoval(entry.id);
+                    else clearMessageHistory(entry);
                 },
             };
         },
     },
 
     start() {
+        refreshPresentation();
+        cleanups.push(equicord.userSettings.onChange(refreshPresentation));
         cache.clear();
         nonces.clear();
         channels.clear();
@@ -969,90 +1601,53 @@ definePlugin({
         disabledDiffMessages.clear();
         const me = UserStore.getCurrentUser();
         selfId = typeof me?.id === "string" ? me.id : null;
+        // Materialize the new default so a fresh install is distinct from a legacy temporary logger.
+        settings.plain.saveMessages = settings.store.saveMessages;
+        activateArchive();
+        registerRestoredRows();
+        restoreSelection(getActiveChannelId());
+        const viewLogs = "MessageLoggerViewLogs";
+        const icon = "icons/PaperClock.svg";
+        addMessagePopoverButton(viewLogs, message => {
+            if (!nativeHistory.has(message.id)) {
+                if (!doesHaveHistory(cache.get(message.id)) || !getLogs().some(log => log.id === message.id)) return null;
+            }
+            return {
+                label: t("View in logs"),
+                icon,
+                onClick: () => openLogsModal("message:" + message.id),
+            };
+        }, icon);
+        cleanups.push(() => removeMessagePopoverButton(viewLogs));
+        const cleanup = setInterval(() => {
+            if (settings.store.timeBasedCleanupMinutes > 0 && getLogs().length) saveLogs(getLogs());
+        }, 60_000);
+        cleanups.push(() => clearInterval(cleanup));
         for (const g of GuildStore.getGuilds()) recordGuildSelfRoles(g, selfId);
-        applyDeleteStyle();
+        removeStyle = registerStyle("ml-reply-overhang", REPLY_OVERHANG_CSS);
+        refreshAllLoggedRows();
 
-        const onClearChannel = (event: Equicord.UiClickEvent, forceUserContext = false) => {
-            const isUserContext = forceUserContext || event.target === "user-context";
-            if (isUserContext) {
-                if (!event.userId) return;
-                const dmChannelIds = new Set<string>();
-                for (const ch of ChannelStore.getChannels()) {
-                    if (
-                        ch?.type === 1
-                        && ch?.id
-                        && (ch.recipient_ids?.includes(event.userId)
-                            || ch.recipients?.some((u: any) => String(u?.id ?? "") === event.userId))
-                    ) {
-                        dmChannelIds.add(String(ch.id));
-                    }
-                }
-                for (const entry of [...cache.values()]) {
-                    const matchesUser = entry.authorId === event.userId || dmChannelIds.has(entry.channelId);
-                    if (matchesUser && doesHaveHistory(entry)) clearMessageHistory(entry);
-                }
-                return;
+        function dmChannelId(userId?: string) {
+            if (!userId) return;
+            return ChannelStore.getChannels().find(ch => ch.type === 1 && (
+                ch.recipient_ids?.includes(userId) || ch.recipients?.some((u: any) => u?.id === userId)
+            ))?.id;
+        }
+
+        function onClearChannel({ channelId }: Equicord.UiClickEvent) {
+            if (!channelId) return;
+            for (const entry of cache.values()) {
+                if (entry.channelId === channelId && doesHaveHistory(entry)) clearMessageHistory(entry);
             }
-            if (!event.channelId && !event.userId) return;
-            for (const entry of [...cache.values()]) {
-                const matchesChannel = Boolean(event.channelId && entry.channelId === event.channelId);
-                const matchesUser = Boolean(!event.channelId && event.userId && entry.authorId === event.userId);
-                if ((matchesChannel || matchesUser) && doesHaveHistory(entry)) clearMessageHistory(entry);
-            }
-        };
+        }
 
         const renderClearChannel = ({ channelId }: Equicord.ContextMenuContext) =>
             [...cache.values()].some(entry => entry.channelId === channelId && doesHaveHistory(entry)) ? {} : null;
 
-        const removeLabel = isMleEnabled() ? "Remove Message (Temporary)" : "Clear Message History";
-
         cleanups.push(
-            addContextMenuItem("message", {
-                id: "ml-toggle-style",
-                label: "Toggle Deleted Highlight",
-                requires: "message-deleted",
-                after: ["Copy Message ID"],
-                onClick(event) {
-                    const entry = event.messageId ? cache.get(event.messageId) : undefined;
-                    if (!entry || !entry.deleted) return;
-                    entry.highlightHidden = !entry.highlightHidden;
-                    syncRowVisuals(entry);
-                },
-            }),
-            addContextMenuItem("message", {
-                id: "ml-toggle-diff",
-                label: "Disable Diff View",
-                labelWhenDiffDisabled: "Enable Diff View",
-                danger: true,
-                requires: "message-diff",
-                after: ["Toggle Deleted Highlight", "Copy Message ID"],
-                onClick(event) {
-                    const entry = event.messageId ? cache.get(event.messageId) : undefined;
-                    if (!entry || !doesHaveHistory(entry)) return;
-                    if (disabledDiffMessages.has(entry.id)) {
-                        disabledDiffMessages.delete(entry.id);
-                    } else {
-                        disabledDiffMessages.add(entry.id);
-                    }
-                    syncRowVisuals(entry);
-                },
-            }),
-            addContextMenuItem("message", {
-                id: "ml-remove-history",
-                label: removeLabel,
-                nativeIcon: "history",
-                danger: true,
-                requires: "message-history",
-                after: ["Disable Diff View", "Enable Diff View", "Toggle Deleted Highlight", "Copy Message ID"],
-                onClick(event) {
-                    const entry = event.messageId ? cache.get(event.messageId) : undefined;
-                    if (!entry || !doesHaveHistory(entry)) return;
-                    clearMessageHistory(entry);
-                },
-            }),
             addContextMenuItem("channel-context", {
                 id: "vc-ml-clear-channel",
-                label: "Clear Message Log",
+                label: t("Clear Message Log"),
                 danger: true,
                 after: ["Mark as Read", "Mark As Read"],
                 render: renderClearChannel,
@@ -1060,7 +1655,7 @@ definePlugin({
             }),
             addContextMenuItem("thread-context", {
                 id: "vc-ml-clear-thread",
-                label: "Clear Message Log",
+                label: t("Clear Message Log"),
                 danger: true,
                 after: ["Mark as Read", "Mark As Read"],
                 render: renderClearChannel,
@@ -1068,23 +1663,19 @@ definePlugin({
             }),
             addContextMenuItem("user-context", {
                 id: "vc-ml-clear-user",
-                label: "Clear Message Log",
+                label: t("Clear Message Log"),
                 danger: true,
                 after: ["Mark as Read", "Mark As Read"],
-                render({ userId }) {
-                    if (!userId) return null;
-                    const dmChannelIds = new Set(ChannelStore.getChannels()
-                        .filter((ch: any) => ch?.type === 1 && (ch.recipient_ids?.includes(userId) || ch.recipients?.some((u: any) => String(u?.id ?? "") === userId)))
-                        .map((ch: any) => String(ch.id)));
-                    return [...cache.values()].some(entry => (entry.authorId === userId || dmChannelIds.has(entry.channelId)) && doesHaveHistory(entry)) ? {} : null;
+                render(context) {
+                    return renderClearChannel({ ...context, channelId: dmChannelId(context.userId) });
                 },
                 onClick(event) {
-                    onClearChannel(event, true);
+                    onClearChannel({ ...event, channelId: dmChannelId(event.userId) });
                 },
             }),
             addContextMenuItem("gdm-context", {
                 id: "vc-ml-clear-gdm",
-                label: "Clear Message Log",
+                label: t("Clear Message Log"),
                 danger: true,
                 after: ["Mark as Read", "Mark As Read"],
                 render: renderClearChannel,
@@ -1094,11 +1685,12 @@ definePlugin({
     },
 
     stop() {
+        flushLogs();
         removeStyle?.();
         removeStyle = null;
         while (cleanups.length) cleanups.pop()?.();
         for (const entry of cache.values()) {
-            if (doesHaveHistory(entry)) {
+            if (doesHaveHistory(entry) || entry.previewDeleted) {
                 updateMessage(entry.channelId, entry.id, { __equicordClearMessageLogger: true });
             }
         }
@@ -1107,17 +1699,71 @@ definePlugin({
         channels.clear();
         selfRolesByGuild.clear();
         disabledDiffMessages.clear();
+        mutedGuilds.clear();
+        currentChannelId = null;
+        resetPages();
         selfId = null;
     },
 
     gateway: {
-        "equicord:context-menu-click"({ owner, id, messageId }: Equicord.UiClickEvent) {
-            if (owner !== "MessageLoggerEnhanced" || id !== "mle-remove-message" || !messageId) return;
-            const entry = cache.get(messageId);
-            if (entry && doesHaveHistory(entry)) clearMessageHistory(entry);
+        "equicord:channel-mounted"({ channelId }: { channelId: string }) {
+            currentChannelId = channelId;
+            restoreSelection(channelId);
         },
-        READY(data: { user?: { id?: string }; guilds?: Record<string, any>[]; merged_members?: any[][] }) {
-            if (typeof data?.user?.id === "string") selfId = data.user.id;
+        "equicord:channel-hydrated"({ channelId }: { channelId: string }) {
+            if (getActiveChannelId() !== channelId) return;
+            loadedPages.add(channelId);
+            schedulePage(channelId);
+        },
+        "equicord:messages-loaded"({ channelId }: { channelId: string }) {
+            loadedPages.add(channelId);
+            schedulePage(channelId);
+        },
+        "equicord:channel-select"({ channelId }: { channelId?: string }) {
+            if (currentChannelId !== channelId) renderedRows.clear();
+            currentChannelId = channelId ?? null;
+            restoreSelection(channelId);
+            if (localAnchor && channelId !== localAnchor.channelId) removeLocalAnchor();
+        },
+        MESSAGE_CREATE({ channel_id, id }: { channel_id: string; id: string }) {
+            if (localAnchor?.channelId === channel_id && id !== localAnchor.id) schedulePage(channel_id);
+        },
+        "equicord:logger-file-error"() { showToast?.(t("Could not save or locate a Message Logger file."), "warning"); },
+        "equicord:logger-preview"({ key, src }: { key: string; src?: string }) { receivePreview(key, src); },
+        "equicord:logger-folder"() { showToast?.(t("Updated the Message Logger folder."), "success"); },
+        "equicord:logger-usage"({ account, bytes }: { account: string; bytes: number }) {
+            if (account === selfId) showToast?.(t("Saved entries: {0} · Attachments: {1} MB", getLogs().length, (bytes / 1048576).toFixed(2)), "info");
+        },
+        "equicord:context-menu-click"({ owner, id, messageId }: Equicord.UiClickEvent) {
+            if (owner === "MessageLogger" && id === "ml-remove-history" && messageId && settings.store.permanentlyRemoveLogByDefault) {
+                removePermanentLog(messageId);
+            }
+        },
+        USER_GUILD_SETTINGS_UPDATE(entry: Record<string, any>) {
+            recordGuildMuteState(entry);
+        },
+        READY(data: { user?: { id?: string }; guilds?: Record<string, any>[]; merged_members?: any[][]; user_guild_settings?: { entries?: Record<string, any>[] } | Record<string, any>[] }) {
+            refreshPresentation();
+            if (data.user?.id && data.user.id !== selfId) {
+                if (selfId) files("forget-buffer");
+                flushLogs();
+                for (const entry of cache.values()) {
+                    if (doesHaveHistory(entry) || entry.previewDeleted) updateMessage(entry.channelId, entry.id, { __equicordClearMessageLogger: true });
+                }
+                cache.clear();
+                nonces.clear();
+                channels.clear();
+                selfRolesByGuild.clear();
+                disabledDiffMessages.clear();
+                currentChannelId = null;
+                resetPages();
+                selfId = data.user.id;
+                activateArchive();
+                restoreSelection(getActiveChannelId());
+            }
+            mutedGuilds.clear();
+            const mutes = data.user_guild_settings;
+            for (const entry of Array.isArray(mutes) ? mutes : mutes?.entries ?? []) recordGuildMuteState(entry);
             if (Array.isArray(data?.guilds)) {
                 const mergedMembers = Array.isArray(data.merged_members) ? data.merged_members : [];
                 for (let i = 0; i < data.guilds.length; i++) {
@@ -1128,10 +1774,6 @@ definePlugin({
                     }
                 }
             }
-            // Refresh remove-history label once all plugins are loaded so MLE detection is accurate.
-            updateContextMenuItem("message", "ml-remove-history", {
-                label: isMleEnabled() ? "Remove Message (Temporary)" : "Clear Message History",
-            });
         },
         GUILD_CREATE(g: Record<string, any>) {
             recordGuildSelfRoles(g);
@@ -1162,6 +1804,7 @@ definePlugin({
 
     gatewayBefore: {
         MESSAGE_CREATE(data: Record<string, any>) {
+            if (nativeHistory.has(data?.id)) return;
             if (!data || typeof data.id !== "string" || typeof data.channel_id !== "string") return;
 
             let mutated = false;
@@ -1181,12 +1824,31 @@ definePlugin({
                 }
             }
 
+            if ((Number(data.flags) & EPHEMERAL) !== 0) {
+                if (mutated) return data;
+                return;
+            }
+            if (data.guild_id && !settings.store.cacheMessagesFromServers
+                && data.channel_id !== getActiveChannelId() && !doesMentionMe(data)) {
+                const allowed = parseIdSet(settings.store.whitelistedIds);
+                if (![data.author?.id, data.channel_id, data.guild_id].some(id => allowed.has(id))) {
+                    if (mutated) return data;
+                    return;
+                }
+            }
             const ts = parseTimestampMs(data.timestamp);
             putCached({
                 id: data.id,
                 channelId: data.channel_id,
+                replyTo: replyTarget(data),
+                avatar: data.author?.avatar,
+                displayName: data.member?.nick ?? data.author?.global_name,
                 guildId: typeof data.guild_id === "string" ? data.guild_id : undefined,
                 authorId: typeof data.author?.id === "string" ? data.author.id : undefined,
+                author: String(data?.author?.username ?? data?.author?.id ?? "Unknown"),
+                webhookId: data?.webhook_id,
+                mentionsMe: doesMentionMe(data ?? {}),
+                embedFlags: embedFlags(data?.embeds),
                 authorBot: Boolean(data.author?.bot),
                 flags: Number(data.flags) || 0,
                 content: typeof data.content === "string" ? data.content : "",
@@ -1199,6 +1861,14 @@ definePlugin({
                 deletedAttachmentIds: new Set(),
             });
 
+            const cached = cache.get(data.id);
+            if (cached?.previewDeleted) syncRowVisuals(cached);
+            if (settings.store.bufferRecentMedia && settings.store.saveMessages && settings.store.logDeletedAttachments
+                && cached?.attachments.length && cached.channelId === getActiveChannelId() && !shouldIgnore(cached, false)) {
+                for (const file of filterAllowedAttachments(cached.attachments)) {
+                    if (file.url) files("buffer", file.url);
+                }
+            }
             if (mutated) return data;
         },
 
@@ -1211,33 +1881,54 @@ definePlugin({
                     prev = getOrHydrateCached(data.channel_id, data.id, data.guild_id);
                 }
             }
-            if (!prev) return;
+            if (!prev || prev.deleted) return;
 
             const ignore = shouldIgnore(prev, true);
             let mutated = false;
             let visualChanged = false;
 
+            if (ignore && typeof data.content === "string") prev.content = data.content;
             if (!ignore && typeof data.content === "string" && data.content !== prev.content) {
                 const ts = parseTimestampMs(data.edited_timestamp);
                 if (prev.history.length === 0) {
                     prev.firstEditTimestamp = prev.timestamp;
                 }
+                recordLog(prev, "edited", data.content);
                 prev.history.push({ content: prev.content, timestamp: ts });
                 prev.content = data.content;
                 visualChanged = true;
             }
 
-            if (!ignore && settings.store.logDeletedAttachments && Array.isArray(data.attachments) && prev.attachments.length > 0) {
-                const currentIds = new Set(data.attachments.map((a: any) => a?.id));
-                const missing = prev.attachments.filter(a => a && !currentIds.has(a.id));
-                if (missing.length > 0) {
-                    for (const a of missing) {
-                        if (a?.id) prev.deletedAttachmentIds.add(String(a.id));
+            if (Array.isArray(data.embeds)) prev.embedFlags = embedFlags(data.embeds);
+            if (typeof data.content === "string" || Array.isArray(data.mentions) || typeof data.mention_everyone === "boolean") {
+                prev.mentionsMe = doesMentionMe({ ...data, content: prev.content, author: { id: prev.authorId } });
+            }
+            if (Array.isArray(data.attachments)) {
+                const deleted = new Set<string>();
+                if (!ignore && settings.store.logDeletedAttachments && prev.attachments.length) {
+                    const current = new Map(data.attachments.map((a: any) => [a.id, a] as const));
+                    const merged = prev.attachments.map(old => {
+                        if (!current.has(old.id)) deleted.add(String(old.id));
+                        const file = current.get(old.id) ?? old;
+                        current.delete(old.id);
+                        return file;
+                    });
+                    if (deleted.size) {
+                        const removed = prev.attachments.filter(a => deleted.has(String(a.id)) && !prev.deletedAttachmentIds.has(String(a.id)));
+                        if (removed.length) {
+                            if (!visualChanged) recordLog(prev, "edited", prev.content);
+                            if (settings.store.saveMessages && selfId) {
+                                for (const file of filterAllowedAttachments(removed)) {
+                                    if (file.url) files("save", file.url);
+                                }
+                            }
+                        }
+                        data.attachments = merged.concat([...current.values()]);
+                        mutated = true;
                     }
-                    data.attachments = [...missing, ...data.attachments];
-                    mutated = true;
-                    visualChanged = true;
                 }
+                visualChanged ||= deleted.size > 0 || prev.deletedAttachmentIds.size > 0;
+                prev.deletedAttachmentIds = deleted;
                 prev.attachments = data.attachments.slice();
             }
 
@@ -1247,8 +1938,10 @@ definePlugin({
             if (mutated) return data;
         },
 
-        MESSAGE_DELETE(data: { id?: string; channel_id?: string; guild_id?: string }) {
+        MESSAGE_DELETE(data: { id?: string; channel_id?: string; guild_id?: string; __equicordLoggerCleanup?: boolean }) {
             if (!data || typeof data.id !== "string" || typeof data.channel_id !== "string") return;
+            // The local event is delivered after its anchor or native row was forgotten.
+            if (data.__equicordLoggerCleanup || localAnchor?.id === data.id) return;
             if (handleMessageDelete(data.channel_id, data.id, data.guild_id)) {
                 return false;
             }

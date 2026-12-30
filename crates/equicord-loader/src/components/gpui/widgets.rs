@@ -1,7 +1,7 @@
 use core::ffi::c_void;
 use core::mem::transmute;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use super::menu_navigation::{self, Item};
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum MenuMark {
     None,
+    Action { icon: Option<&'static str>, danger: bool },
     Submenu,
     Checkbox(bool),
     Radio(bool),
@@ -127,6 +128,74 @@ static MESSAGE_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_
 static ID_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_id_click_event::<false> as *const c_void);
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static SEEK_CLICK_CALLBACK: CallbackVtable = CallbackVtable::new(on_seek_click_event as *const c_void);
+static IMAGE_DOWN: CallbackVtable = CallbackVtable::new(image_pointer::<0> as *const c_void);
+static IMAGE_MOVE: CallbackVtable = CallbackVtable::new(image_pointer::<1> as *const c_void);
+static IMAGE_UP: CallbackVtable = CallbackVtable::new(image_pointer::<2> as *const c_void);
+
+fn image_position([x, y]: [f32; 2], [left, top, w, h]: [f32; 4]) -> Option<[f32; 2]> {
+    if w <= 0. || h <= 0. {
+        return None;
+    }
+    let point = [(x - left) / w, (y - top) / h];
+    point.iter().all(|coord| (0.0..=1.0).contains(coord)).then_some(point)
+}
+
+unsafe extern "C-unwind" fn image_pointer<const KIND: u8>(
+    listener: *const [usize; 3],
+    event: *const [f32; 2],
+    phase: u8,
+    hitbox: *const u8,
+    _window: *mut c_void,
+    _app: *mut c_void,
+) {
+    // Only the active modal has a hover preview. Send one leave when it loses the pointer.
+    thread_local! { static OVER_IMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    // SAFETY: attach_image_pointer stores the callback and hover flag.
+    let [handler, hover, slot] = unsafe { *listener };
+    let handler = |kind: &str, x, y| {
+        // SAFETY: the indexed listener stores its one-based slot in the third word.
+        unsafe {
+            if slot == 0 {
+                transmute::<usize, fn(&str, f32, f32)>(handler)(kind, x, y);
+            } else {
+                transmute::<usize, fn(usize, &str, f32, f32)>(handler)(slot - 1, kind, x, y);
+            }
+        }
+    };
+    // SAFETY: as for sliders, GPUI supplies the mouse position and the live hitbox.
+    let Some([x, y]) = image_position(unsafe { *event }, unsafe {
+        hitbox.add(8).cast::<[f32; 4]>().read_unaligned()
+    }) else {
+        if KIND == 1 && phase == 0 && hover != 0 && OVER_IMAGE.replace(false) {
+            handler("leave", 0.0, 0.0);
+        }
+        return;
+    };
+    if KIND == 1 && phase == 0 && hover != 0 {
+        OVER_IMAGE.set(true);
+    }
+    let kind = if KIND == 1 {
+        if phase != 0 {
+            return;
+        }
+        // SAFETY: MouseMoveEvent stores the pressed button at +8.
+        if unsafe { event.cast::<u8>().add(8).read() } == 2 {
+            "drag"
+        } else if hover != 0 {
+            "hover"
+        } else {
+            return;
+        }
+    } else {
+        // SAFETY: down and up share the button and position fields.
+        if !unsafe { is_left_press_inside(event, phase, hitbox) } {
+            return;
+        }
+        if KIND == 0 { "down" } else { "up" }
+    };
+    handler(kind, x, y);
+}
+
 static HOVER_MOVE_CALLBACK: CallbackVtable = CallbackVtable::new(on_hover_move_event as *const c_void);
 static SLIDE_DOWN_CALLBACK: CallbackVtable = CallbackVtable {
     drop: drop_owned_arg,
@@ -154,6 +223,27 @@ static OVERLAY_DISMISS_CALLBACK: CallbackVtable = CallbackVtable::new(on_overlay
 static SCROLL: AtomicUsize = AtomicUsize::new(0);
 // Independent per-id Rc<RefCell<Point<Pixels>>> scroll handles for scrollable modal panes.
 static SCROLL_BOXES: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
+// Scroll boxes whose width a caller asked for: the offset cell that marks each one, and its last laid-out width.
+static MEASURED: [(AtomicUsize, AtomicU32); 4] = [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 4];
+
+/// Records the width of a measured scroll box. The Div prepaint hook calls it with each Div's Interactivity and bounds.
+pub(super) unsafe fn note_prepaint(interactivity: *const u8, bounds: [f32; 4]) {
+    // Slots fill in order, so an empty first slot means nothing is measured.
+    if MEASURED[0].0.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(&(_, _, _, Some(field), _)) = HOVER.get() else {
+        return;
+    };
+    // SAFETY: the caller passes a live Interactivity, which holds its scroll offset cell at `field`.
+    let cell = unsafe { interactivity.add(field).cast::<usize>().read_unaligned() };
+    if let Some((_, width)) = MEASURED
+        .iter()
+        .find(|(marker, _)| cell != 0 && marker.load(Ordering::Relaxed) == cell)
+    {
+        width.store(bounds[2].to_bits(), Ordering::Relaxed);
+    }
+}
 // The EntityId of the view that rendered the last open select.
 static VIEW: AtomicU64 = AtomicU64::new(0);
 // The EntityId of the view that rendered `UserPanels` (bottom-left account bar).
@@ -264,9 +354,8 @@ unsafe extern "C-unwind" fn on_button_event<const BUTTON: u8>(
     if BUTTON != ANY_BUTTON && unsafe { event.cast::<u8>().add(0x10).read() } != BUTTON {
         return;
     }
-    // SAFETY: MouseDownEvent starts with its position `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
-    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
-    if !(left..=left + width).contains(&x) || !(top..=top + height).contains(&y) {
+    // SAFETY: GPUI passes the pointer event and the listening element's Hitbox.
+    if !unsafe { hits(event, hitbox) } {
         return;
     }
     // SAFETY: `listener` holds `[handler_fn, arg_ptr, arg_len]` and the arg lives as long as the listener. A
@@ -306,6 +395,7 @@ unsafe extern "C-unwind" fn on_dialog_press(
 
 // The mouse down, up, move and exit listener Vecs. DISMISS's mouse_down is the second drain, the up Vec on Windows.
 fn pointer_vectors() -> Option<[usize; 4]> {
+    OVERLAY.get()?;
     #[cfg(all(windows, target_arch = "x86_64"))]
     return super::surface_hooks::surface_input::POINTER
         .get()
@@ -317,6 +407,16 @@ fn pointer_vectors() -> Option<[usize; 4]> {
     });
     #[cfg(not(any(all(any(windows, target_os = "linux"), target_arch = "x86_64"), target_os = "macos")))]
     None
+}
+
+/// Whether the pointer is over the hitbox where it shows: inside its bounds and inside its clip, so a row scrolled out
+/// of a scroll box does not take presses meant for what is drawn over it.
+unsafe fn hits(event: *const [f32; 2], hitbox: *const u8) -> bool {
+    // SAFETY: pointer events start with `[x, y]`, and Hitbox has its bounds and then its clip at +8.
+    let ([x, y], rects) = unsafe { (*event, hitbox.add(8).cast::<[[f32; 4]; 2]>().read_unaligned()) };
+    rects.into_iter().all(|[left, top, width, height]| {
+        width > 0.0 && height > 0.0 && (left..=left + width).contains(&x) && (top..=top + height).contains(&y)
+    })
 }
 
 unsafe fn is_left_press_inside(event: *const [f32; 2], phase: u8, hitbox: *const u8) -> bool {
@@ -332,9 +432,8 @@ unsafe fn is_left_press_inside(event: *const [f32; 2], phase: u8, hitbox: *const
     if unsafe { event.cast::<u8>().add(0x10).read() } != 2 {
         return false;
     }
-    // SAFETY: MouseDownEvent starts with `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
-    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
-    (left..=left + width).contains(&x) && (top..=top + height).contains(&y)
+    // SAFETY: the caller passes GPUI's pointer event and the listening element's Hitbox.
+    unsafe { hits(event, hitbox) }
 }
 
 unsafe extern "C-unwind" fn on_left_click_event(
@@ -556,6 +655,8 @@ unsafe extern "C-unwind" fn on_slide_up(
         let handler: fn(&str, f32, *mut c_void) = unsafe { transmute(handler) };
         handler(&arg, fraction, app);
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    crate::patches::vc_panel_settings::finish(handler, app);
     Gpui::notify_view(app, view);
 }
 
@@ -591,9 +692,8 @@ unsafe extern "C-unwind" fn on_hover_move_event(
     if phase != 0 {
         return;
     }
-    // SAFETY: MouseMoveEvent starts with `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
-    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
-    let inside = width > 0.0 && height > 0.0 && (left..=left + width).contains(&x) && (top..=top + height).contains(&y);
+    // SAFETY: GPUI passes the pointer event and the listening element's Hitbox.
+    let inside = unsafe { hits(event, hitbox) };
     // SAFETY: `listener` holds `[flag_ptr, on_change_fn, 0]`.
     let (flag, on_change) = unsafe {
         let [flag_ptr, handler, _] = *listener;
@@ -618,9 +718,8 @@ unsafe extern "C-unwind" fn on_hover_id_event(
     if phase != 0 {
         return;
     }
-    // SAFETY: MouseMoveEvent starts with `[x, y]`, and Hitbox has `[left, top, width, height]` at +8.
-    let ([x, y], [left, top, width, height]) = unsafe { (*event, hitbox.add(8).cast::<[f32; 4]>().read_unaligned()) };
-    let inside = width > 0.0 && height > 0.0 && (left..=left + width).contains(&x) && (top..=top + height).contains(&y);
+    // SAFETY: GPUI passes the pointer event and the listening element's Hitbox.
+    let inside = unsafe { hits(event, hitbox) };
     // SAFETY: `listener` holds `[target_id, current_ptr, on_change_fn]`.
     let (target_id, current, on_change) = unsafe {
         let [id, cur_ptr, handler] = *listener;
@@ -820,9 +919,17 @@ impl Gpui {
         // The original menu's selected fill is #35353b at full opacity.
         const SELECTED: [f32; 4] = [2.0 / 3.0, 0.05357, 56.0 / 255.0, 1.0];
         const MARK_BORDER: [f32; 4] = [2.0 / 3.0, 0.02, 113.0 / 255.0, 1.0];
+        let icon = match *mark {
+            MenuMark::Action { icon, .. } => icon,
+            _ => None,
+        };
         let row = self.style(self.flex(self.div()), |style| {
             style.put(style.layout.align_items, CENTER);
-            style.put(style.layout.justify_content, SPACE_BETWEEN);
+            if icon.is_some() {
+                style.px::<2>(style.layout.gap, 8.0);
+            } else {
+                style.put(style.layout.justify_content, SPACE_BETWEEN);
+            }
             style.px::<1>(style.layout.size + 8, 32.0);
             style.put(style.layout.flex_shrink, 1u64);
             style.px::<1>(style.layout.padding + 8, 8.0);
@@ -832,7 +939,12 @@ impl Gpui {
                 style.background(SELECTED);
             }
         });
-        let text = self.style(self.text(label, 12.5, 500.0, TEXT), |style| {
+        let color = if matches!(mark, MenuMark::Action { danger: true, .. }) {
+            crate::components::plugin_modal::RED
+        } else {
+            TEXT
+        };
+        let text = self.style(self.text(label, 12.5, 500.0, color), |style| {
             style.flex_shrink(1.0);
             style.px::<1>(style.layout.min_size, 0.0);
             style.put(style.layout.overflow, [2u8; 2]);
@@ -840,9 +952,14 @@ impl Gpui {
             style.put(style.layout.text_overflow, 0u64);
             style.put(style.layout.text_overflow + 8, SharedString::new("\u{2026}"));
         });
+        let row = if let Some(path) = icon {
+            self.child(row, self.hover_icon(path, 16.0, color, color))
+        } else {
+            row
+        };
         let mut row = self.child(row, text);
         let mark = match *mark {
-            MenuMark::None => None,
+            MenuMark::None | MenuMark::Action { .. } => None,
             MenuMark::Submenu => Some(self.hover_icon("icons/ChevronSmallRight.svg", 14.0, MUTED, TEXT)),
             MenuMark::Radio(checked) => {
                 let circle = self.style(self.div(), |style| {
@@ -1252,22 +1369,22 @@ impl Gpui {
 
     /// Attach a native GPUI vertical scroll container with an independent per-`id` scroll offset
     /// (powered by GPUI's `Interactivity::scroll_offset` + `overflow: [Hidden, Scroll]`).
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     pub(crate) fn tracks_scroll_offsets(&self) -> bool {
         matches!(HOVER.get(), Some((_, _, _, Some(_), _))) && OVERLAY.get().is_some()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
     pub(crate) fn menu_scroll(&self, content: Div, key: &'static str, height: f32) -> Div {
         self.scroll_box(key, Some(height), None, None, false, content)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
     pub(crate) fn reset_menu_scroll(&self, key: &'static str) {
         self.menu_offset(key, |offset| *offset = 0.0);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
     fn menu_offset<R>(&self, key: &'static str, update: impl FnOnce(&mut f32) -> R) -> Option<R> {
         let handles = SCROLL_BOXES.lock().unwrap_or_else(|error| error.into_inner());
         let &address = handles.get(key)?;
@@ -1294,7 +1411,7 @@ impl Gpui {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
     pub(crate) fn menu_scroll_offset(&self, key: &'static str) -> f32 {
         self.menu_offset(key, |offset| *offset / zoom()).unwrap_or(0.0)
     }
@@ -1366,6 +1483,26 @@ impl Gpui {
             }
         }
         content
+    }
+
+    /// The width the scroll box `id` was last laid out at, once the Div prepaint hook has seen it. The first call starts
+    /// measuring and returns None, as do builds without that hook.
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    pub(crate) fn scroll_box_width(&self, id: &'static str) -> Option<f32> {
+        let cell = *SCROLL_BOXES.lock().unwrap_or_else(|e| e.into_inner()).get(id)?;
+        if let Some((_, width)) = MEASURED
+            .iter()
+            .find(|(marker, _)| marker.load(Ordering::Relaxed) == cell)
+        {
+            let width = f32::from_bits(width.load(Ordering::Relaxed)) / zoom();
+            return (width > 0.0).then_some(width);
+        }
+        let _ = MEASURED.iter().find(|(marker, _)| {
+            marker
+                .compare_exchange(0, cell, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        });
+        None
     }
 
     /// Reset all modal `scroll_box` vertical offsets back to the top (called when opening a new modal).
@@ -1455,15 +1592,25 @@ impl Gpui {
         self.attach_listener(div, up, [release as usize, 0, 0], &RELEASE_CALLBACK)
     }
 
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    pub(crate) fn clicks_ready() -> bool {
+        super::is_ready() && pointer_vectors().is_some()
+    }
+
+    pub fn attach_left_press_owned(&self, div: Div, arg: &str, handler: fn(&str, *mut c_void)) -> Div {
+        let Some([down, ..]) = pointer_vectors() else {
+            return div;
+        };
+        let [arg, len] = leaked_text::leak(arg);
+        self.attach_listener(div, down, [handler as usize, arg, len], &OWNED_LEFT_CLICK_CALLBACK)
+    }
+
     pub fn attach_left_click_owned(&self, div: Div, arg: &str, handler: fn(&str, *mut c_void)) -> Div {
-        self.attach_mouse_up(
-            div,
-            || {
-                let [arg, len] = leaked_text::leak(arg);
-                [handler as usize, arg, len]
-            },
-            &OWNED_LEFT_CLICK_CALLBACK,
-        )
+        let Some([_, up, ..]) = pointer_vectors() else {
+            return div;
+        };
+        let [arg, len] = leaked_text::leak(arg);
+        self.attach_listener(div, up, [handler as usize, arg, len], &OWNED_LEFT_CLICK_CALLBACK)
     }
 
     pub fn attach_message_click(&self, div: Div, ids: [u64; 2]) -> Div {
@@ -1508,6 +1655,24 @@ impl Gpui {
         self.attach_listener(div, movement, words(), &SLIDE_MOVE_CALLBACK)
     }
 
+    pub(crate) fn attach_image_pointer(&self, div: Div, hover: bool, handler: fn(&str, f32, f32)) -> Div {
+        self.image_listeners(div, [handler as usize, usize::from(hover), 0])
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn attach_tile_pointer(&self, div: Div, index: usize, handler: fn(usize, &str, f32, f32)) -> Div {
+        self.image_listeners(div, [handler as usize, 0, index + 1])
+    }
+
+    fn image_listeners(&self, div: Div, words: [usize; 3]) -> Div {
+        let Some([down, up, movement, _]) = pointer_vectors() else {
+            return div;
+        };
+        let div = self.attach_listener(div, down, words, &IMAGE_DOWN);
+        let div = self.attach_listener(div, movement, words, &IMAGE_MOVE);
+        self.attach_listener(div, up, words, &IMAGE_UP)
+    }
+
     fn attach_listener<const N: usize>(
         &self,
         mut div: Div,
@@ -1543,7 +1708,7 @@ impl Gpui {
 
     pub fn slider<S: AsRef<str>>(
         &self,
-        value: f32,
+        value: impl Into<Option<f32>>,
         marks: &[(f32, S)],
         disabled: bool,
         shown: &str,
@@ -1598,7 +1763,10 @@ impl Gpui {
         let mut track = self.style(self.div(), |style| style.px::<1>(style.layout.size + 8, 20.0));
         track = self.child(track, bar(1.0, [0.0, 0.0, 0.35, 1.0]));
         let fill = if disabled { [0.0, 0.0, 0.45, 1.0] } else { BRAND };
-        track = self.child(track, bar(at(value), fill));
+        let value = value.into();
+        if let Some(value) = value {
+            track = self.child(track, bar(at(value), fill));
+        }
         for (mark, label) in marks {
             let text = self.style(self.text(label.as_ref(), 12.0, 0.0, MUTED), |style| {
                 style.put(style.layout.white_space, 1u8);
@@ -1606,39 +1774,41 @@ impl Gpui {
             labels = self.child(labels, pin(at(*mark), text));
             track = self.child(track, pin(at(*mark), block(2.0, 16.0, 1.0, [0.0, 0.0, 0.55, 1.0])));
         }
-        let mut thumb = block(16.0, 16.0, 8.0, if disabled { MUTED } else { TEXT });
-        if !disabled {
-            let dragging = SLIDING
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .as_ref()
-                .is_some_and(|(sliding, text, ..)| *sliding == handler as usize && text == arg);
-            let bubble = self.style(self.text(shown, 12.0, 600.0, TEXT), |style| {
-                style.put(style.layout.white_space, 1u8);
-                style.px::<4>(style.layout.padding, 4.0);
-                style.px::<1>(style.layout.padding + 8, 8.0);
-                style.px::<1>(style.layout.padding + 24, 8.0);
-                style.px::<4>(style.layout.corner_radii, 4.0);
-                style.background([0.63, 0.08, 0.07, 1.0]);
-                style.border_with_color(MENU_OUTLINE);
-            });
-            let mut tip = self.style(pin(0.5, bubble), |style| {
-                style.px::<1>(style.layout.inset, -30.0);
-                style.px::<1>(style.layout.size + 8, 24.0);
-                if !dragging {
-                    style.put(style.layout.opacity, 1u32);
-                    style.put(style.layout.opacity + 4, 0.0f32);
-                }
-            });
-            if !dragging {
-                tip = self.group_hover(tip, SLIDER_THUMB, |style| {
-                    style.put(style.layout.opacity, 1u32);
-                    style.put(style.layout.opacity + 4, 1.0f32);
+        if let Some(value) = value {
+            let mut thumb = block(16.0, 16.0, 8.0, if disabled { MUTED } else { TEXT });
+            if !disabled {
+                let dragging = SLIDING
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .as_ref()
+                    .is_some_and(|(sliding, text, ..)| *sliding == handler as usize && text == arg);
+                let bubble = self.style(self.text(shown, 12.0, 600.0, TEXT), |style| {
+                    style.put(style.layout.white_space, 1u8);
+                    style.px::<4>(style.layout.padding, 4.0);
+                    style.px::<1>(style.layout.padding + 8, 8.0);
+                    style.px::<1>(style.layout.padding + 24, 8.0);
+                    style.px::<4>(style.layout.corner_radii, 4.0);
+                    style.background([0.63, 0.08, 0.07, 1.0]);
+                    style.border_with_color(MENU_OUTLINE);
                 });
+                let mut tip = self.style(pin(0.5, bubble), |style| {
+                    style.px::<1>(style.layout.inset, -30.0);
+                    style.px::<1>(style.layout.size + 8, 24.0);
+                    if !dragging {
+                        style.put(style.layout.opacity, 1u32);
+                        style.put(style.layout.opacity + 4, 0.0f32);
+                    }
+                });
+                if !dragging {
+                    tip = self.group_hover(tip, SLIDER_THUMB, |style| {
+                        style.put(style.layout.opacity, 1u32);
+                        style.put(style.layout.opacity + 4, 1.0f32);
+                    });
+                }
+                thumb = self.child(self.group(thumb, SLIDER_THUMB), tip);
             }
-            thumb = self.child(self.group(thumb, SLIDER_THUMB), tip);
+            track = self.child(track, pin(at(value), thumb));
         }
-        track = self.child(track, pin(at(value), thumb));
         if !disabled {
             // CursorStyle::PointingHand
             track = self.style(track, |style| style.put(style.layout.mouse_cursor, 5u8));
@@ -2135,6 +2305,15 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+    fn unavailable_clicks_skip_listener_allocation() {
+        assert!(!Gpui::clicks_ready());
+        let bytes = [42; size_of::<Div>()];
+        let result = Gpui.attach_mouse_up(Div(bytes), || panic!("unexpected listener"), &OWNED_LEFT_CLICK_CALLBACK);
+        assert_eq!(result.0, bytes);
+    }
+
+    #[test]
     fn owned_left_click_hands_its_copy_to_the_handler_and_frees_it() {
         let arg = String::from("message_accessory\x1fmessageTranslate\x1fmessage-translate-1\x1f3");
         let [text, len] = leaked_text::leak(&arg);
@@ -2143,8 +2322,13 @@ mod tests {
         drop(arg);
         // A MouseDownEvent at (10, 10) whose MouseButton, in the byte at +0x10, is Left (2).
         let event = [10.0f32, 10.0, 0.0, 0.0, f32::from_le_bytes([2, 0, 0, 0]), 0.0];
-        let mut hitbox = [0u8; 24];
-        hitbox[8..].copy_from_slice(&[0.0f32, 0.0, 20.0, 20.0].map(f32::to_ne_bytes).concat());
+        // The bounds and the clip of a 20 by 20 Hitbox at the origin.
+        let mut hitbox = [0u8; 40];
+        hitbox[8..].copy_from_slice(
+            &[0.0f32, 0.0, 20.0, 20.0, 0.0, 0.0, 20.0, 20.0]
+                .map(f32::to_ne_bytes)
+                .concat(),
+        );
         // SAFETY: the vtable's call and drop take this listener, which `leaked_text::leak` filled, and an event inside the
         // hitbox. The drop runs once, as Phoenix does when it drops the listener.
         unsafe {
@@ -2174,12 +2358,33 @@ mod tests {
     }
 
     #[test]
+    fn a_row_scrolled_out_of_its_clip_is_not_hit() {
+        // A 20 by 20 row whose scroll box clip starts 15px further down, so only its bottom 5px show.
+        let mut hitbox = [0u8; 40];
+        hitbox[8..].copy_from_slice(
+            &[0.0f32, 0.0, 20.0, 20.0, 0.0, 15.0, 20.0, 100.0]
+                .map(f32::to_ne_bytes)
+                .concat(),
+        );
+        // SAFETY: both points are `[x, y]` and the Hitbox holds its bounds and clip at +8.
+        unsafe {
+            assert!(!hits(&[10.0, 10.0], hitbox.as_ptr()));
+            assert!(hits(&[10.0, 18.0], hitbox.as_ptr()));
+        }
+    }
+
+    #[test]
     fn a_press_a_dialog_took_does_not_reach_what_is_under_it() {
         let listener = [record as fn(&str, *mut c_void) as usize, "card".as_ptr() as usize, 4];
         // A left press at (10, 10), inside the card.
         let event = [10.0f32, 10.0, 0.0, 0.0, f32::from_le_bytes([2, 0, 0, 0]), 0.0];
-        let mut hitbox = [0u8; 24];
-        hitbox[8..].copy_from_slice(&[0.0f32, 0.0, 20.0, 20.0].map(f32::to_ne_bytes).concat());
+        // The bounds and the clip of a 20 by 20 Hitbox at the origin.
+        let mut hitbox = [0u8; 40];
+        hitbox[8..].copy_from_slice(
+            &[0.0f32, 0.0, 20.0, 20.0, 0.0, 0.0, 20.0, 20.0]
+                .map(f32::to_ne_bytes)
+                .concat(),
+        );
         let dispatch = |vtable: &CallbackVtable, phase: u8| {
             // SAFETY: both callbacks have this signature, and the listener and event outlive the call.
             unsafe {
@@ -2222,6 +2427,16 @@ mod tests {
     }
 
     #[test]
+    fn image_pointer_is_relative_to_the_visible_preview() {
+        assert_eq!(
+            super::image_position([120., 90.], [20., 30., 400., 120.]),
+            Some([0.25, 0.5])
+        );
+        assert_eq!(super::image_position([19., 90.], [20., 30., 400., 120.]), None);
+        assert_eq!(super::image_position([20., 90.], [20., 30., 0., 120.]), None);
+    }
+
+    #[test]
     fn a_drag_moves_only_the_slider_it_started_on_until_the_button_is_released() {
         let listener = |arg: &'static str| {
             [
@@ -2242,8 +2457,12 @@ mod tests {
                 f32::from_le_bytes([2, 0, 0, 0]),
                 0.0,
             ];
-            let mut hitbox = [0u8; 24];
-            hitbox[8..].copy_from_slice(&[left, 0.0, 20.0, 20.0].map(f32::to_ne_bytes).concat());
+            let mut hitbox = [0u8; 40];
+            hitbox[8..].copy_from_slice(
+                &[left, 0.0, 20.0, 20.0, left, 0.0, 20.0, 20.0]
+                    .map(f32::to_ne_bytes)
+                    .concat(),
+            );
             // SAFETY: every slider callback has this signature, and the listener and event outlive the call.
             unsafe {
                 let call: unsafe extern "C-unwind" fn(

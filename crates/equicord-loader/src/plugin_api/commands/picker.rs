@@ -942,6 +942,8 @@ pub fn install(image: &Image) -> String {
                     Err(refusal) => refusal.describe("option converter"),
                     Ok(()) => {
                         KIND_OFFSET.store(kind_offset as usize, Ordering::Relaxed);
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        crate::patches::better_commands::install(image, kind_offset);
                         #[cfg(target_arch = "aarch64")]
                         let convert_detour = eq_convert_option_entry as *const () as usize;
                         #[cfg(target_arch = "x86_64")]

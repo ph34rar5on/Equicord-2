@@ -1,10 +1,12 @@
 import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
+import { addHeaderBarButton, updateHeaderBarButton } from "@api/HeaderBar";
+import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, UserStore } from "@api/Stores";
-import { registerStyle } from "@api/Styles";
 import { Devs } from "@utils/constants";
-import { openModal } from "@utils/modal";
+import { confirmAction, openModal } from "@utils/modal";
+import { openChannel } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const PinOrder = {
@@ -14,12 +16,10 @@ const PinOrder = {
 
 const DEFAULT_COLOR = 10070709;
 const LEGACY_STORE_KEY = "PinDMs_pinnedChannels";
-const STYLE_ID = "pin-dms";
-const STYLE_CSS = [
-    ".vc-pindms-section-container { box-sizing: border-box; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; font-size: 14px; line-height: 16px; letter-spacing: 0.02em; font-weight: 500; cursor: pointer; }",
-    ".vc-pindms-collapse-icon { width: 16px; height: 16px; transform: rotate(90deg); }",
-    ".vc-pindms-collapsed .vc-pindms-collapse-icon { transform: rotate(0deg); }",
-].join("\n");
+const latest = new Map<string, string>();
+let panelOwner = "";
+let page = 0;
+const PAGE_SIZE = 8;
 
 interface Category {
     id: string;
@@ -29,7 +29,7 @@ interface Category {
     channels: string[];
 }
 
-const cleanups: (() => void)[] = [];
+let removeButton: (() => void) | undefined;
 let stopped = false;
 
 const settings = definePluginSettings({
@@ -40,6 +40,7 @@ const settings = definePluginSettings({
             { label: "Most recent message", value: PinOrder.LastMessage, default: true },
             { label: "Custom (right click channels to reorder)", value: PinOrder.Custom },
         ],
+        onChange: () => { if (panelOwner) renderPins(); },
     },
     canCollapseDmSection: {
         displayName: "Can Collapse DM Section",
@@ -63,6 +64,10 @@ const settings = definePluginSettings({
         type: OptionType.CUSTOM,
         default: {} as Record<string, Category[]>,
         description: "",
+        onChange() {
+            refreshMemberListDecorators();
+            if (panelOwner) renderPins();
+        },
     },
 });
 
@@ -87,6 +92,10 @@ function saveCategoriesFor(userId: string, categories: Category[]): void {
         ...base,
         [userId]: categories.map(c => ({ ...c, channels: [...c.channels] })),
     };
+    if (userId === currentUserId()) {
+        refreshMemberListDecorators();
+        if (panelOwner) renderPins();
+    }
 }
 
 function saveCategories(categories: Category[]): void {
@@ -158,9 +167,84 @@ function resolveUserDmTarget(event: { channelId?: string; userId?: string; }): s
         || (event.userId ? findDmChannelForUser(event.userId) : undefined);
 }
 
-function openCategoryModal(channelId: string): void {
-    let name = `Pin Category ${getCategories().length + 1}`;
-    let color = DEFAULT_COLOR;
+function categoryColor(color = DEFAULT_COLOR): string {
+    return `#${color.toString(16).padStart(6, "0")}`;
+}
+
+function refreshPinnedChannel({ id }: { id: string }) {
+    if (!id || !isPinned(id)) return;
+    refreshMemberListDecorators();
+    if (panelOwner) renderPins();
+}
+
+function renderPins(): void {
+    if (panelOwner !== currentUserId()) panelOwner = "";
+    if (!panelOwner) {
+        page = 0;
+        updateHeaderBarButton("pin-dms", { icon: "icons/Pin.svg", tooltip: "Pinned DMs", active: false, popout: null });
+        return;
+    }
+    const children: Equicord.UiNode[] = [];
+    const categories = getCategories();
+    for (const [index, category] of categories.entries()) {
+        const { id, name, color, collapsed } = category;
+        const actions: Equicord.UiNode[] = [
+            { type: "dot", color: categoryColor(color), size: 10 },
+            {
+                type: "button", id: `toggle-${id}`, label: name, action: `toggle:${id}`, size: "small",
+                icon: collapsed ? "icons/ChevronSmallRight.svg" : "icons/ChevronSmallDown.svg",
+            },
+            { type: "button", id: `edit-${id}`, label: "", tooltip: "Edit", icon: "icons/Pencil.svg", size: "small", action: `edit:${id}` },
+        ];
+        if (index > 0) actions.push({ type: "button", id: `up-${id}`, label: "", tooltip: "Move Up", icon: "icons/ChevronSmallUp.svg", action: `up:${id}` });
+        if (index + 1 < categories.length) actions.push({ type: "button", id: `down-${id}`, label: "", tooltip: "Move Down", icon: "icons/ChevronSmallDown.svg", action: `down:${id}` });
+        actions.push({ type: "button", id: `delete-${id}`, label: "", tooltip: "Delete", icon: "icons/Trash.svg", color: "danger", action: `delete:${id}` });
+        children.push({
+            type: "row", gap: 4, align: "center", wrap: true, children: actions,
+        });
+        if (collapsed) continue;
+        const channels = category.channels.flatMap(channelId => {
+            const channel = ChannelStore.getChannel(channelId);
+            if (channel?.type !== 1 && channel?.type !== 3) return [];
+            const cached = String(channel.last_message_id ?? "0").padStart(20, "0");
+            const recent = latest.get(channelId) ?? "";
+            const last = recent > cached ? recent : cached;
+            return [{ channelId, channel, last }];
+        });
+        if (settings.store.pinOrder !== PinOrder.Custom) channels.sort((a, b) => b.last.localeCompare(a.last));
+        for (const { channelId, channel } of channels) {
+            const label = channel.name || channelRecipientIds(channel).map(userId => {
+                const user = UserStore.getUser(userId);
+                return user?.global_name || user?.username || userId;
+            }).join(", ");
+            children.push({
+                type: "button", id: `dm-${channelId}`, label: label || channelId,
+                variant: "secondary", action: `open:${channelId}`,
+            });
+        }
+    }
+    const pages = Math.max(1, Math.ceil(children.length / PAGE_SIZE));
+    page = Math.min(pages - 1, Math.max(0, page));
+    const visible = children.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+    if (pages > 1) visible.push({
+        type: "row", gap: 6, align: "center", justify: "between",
+        children: [
+            { type: "button", id: "previous", label: "Previous", disabled: page === 0, action: "previous" },
+            { type: "text", text: `${page + 1} / ${pages}` },
+            { type: "button", id: "next", label: "Next", disabled: page === pages - 1, action: "next" },
+        ],
+    });
+    visible.push({ type: "button", id: "add-category", label: "Add Category", size: "small", action: "add" });
+    updateHeaderBarButton("pin-dms", {
+        icon: "icons/Pin.svg", tooltip: "Pinned DMs", active: true,
+        popout: { type: "stack", gap: 6, children: visible },
+    });
+}
+
+function openCategoryModal(channelId?: string, category?: Category): void {
+    const owner = currentUserId();
+    let name = category?.name ?? `Pin Category ${getCategories().length + 1}`;
+    let color = category?.color ?? DEFAULT_COLOR;
     const body = (): Equicord.UiNode => ({
         type: "stack",
         gap: 8,
@@ -168,20 +252,26 @@ function openCategoryModal(channelId: string): void {
             { type: "heading", title: "Name" },
             { type: "input", id: "pindms-name", value: name, action: "name" },
             { type: "heading", title: "Color" },
-            { type: "color", id: "pindms-color", value: `#${color.toString(16).padStart(6, "0")}`, action: "color" },
+            { type: "color", id: "pindms-color", value: categoryColor(color), action: "color" },
         ],
     });
-    const footer = (): Equicord.CustomModalFooterButton[] => [{ label: "Create", variant: "primary", disabled: !name, action: "create" }];
+    const footer = (): Equicord.CustomModalFooterButton[] => [{ label: category ? "Save" : "Create", variant: "primary", disabled: !name.trim(), action: "save" }];
     const modal = openModal({
-        title: "New Category",
+        title: category ? "Edit Category" : "New Category",
         size: "sm",
         body: body(),
         footer: footer(),
         onAction(action, value) {
             if (action === "name") name = value ?? "";
             else if (action === "color" && /^#?[0-9a-f]{6}$/i.test(value ?? "")) color = parseInt(value!.replace("#", ""), 16);
-            else if (action === "create" && name) {
-                saveCategories([...getCategories(), { id: `cat-${Date.now()}`, name, color, collapsed: false, channels: [channelId] }]);
+            else if (action === "save" && name.trim()) {
+                if (stopped || owner !== currentUserId()) return modal.close();
+                name = name.trim();
+                if (category) {
+                    saveCategories(getCategories().map(c => c.id === category.id ? { ...c, name, color } : c));
+                } else if (!channelId || !isPinned(channelId)) {
+                    saveCategories([...getCategories(), { id: `cat-${Date.now()}`, name, color, collapsed: false, channels: channelId ? [channelId] : [] }]);
+                }
                 modal.close();
                 return;
             }
@@ -269,7 +359,7 @@ async function migratePinsForUser(userId: string): Promise<void> {
 
 definePlugin({
     name: "PinDMs",
-    description: "Allows you to pin private channels to the top of your DM list. To pin/unpin or re-order pins, right click DMs",
+    description: "Right-click DMs to pin them in categories. Open Pinned DMs from the header.",
     tags: ["Friends", "Organisation"],
     authors: [Devs.Ven, Devs.Aria],
     isVencord: true,
@@ -281,28 +371,107 @@ definePlugin({
         "channel-context": userContext,
     },
 
+    renderMemberListDecorator({ channel, type }) {
+        if (type !== "dm" || !channel?.id) return null;
+        const category = getCategories().find(c => c.channels.includes(String(channel.id)));
+        if (!category) return null;
+        return {
+            icon: "icons/Pin.svg", size: 14, color: categoryColor(category.color), tooltip: category.name,
+            onClick() {
+                panelOwner = currentUserId();
+                renderPins();
+            },
+        };
+    },
+
     start() {
         stopped = false;
-        cleanups.splice(0).forEach(fn => fn());
+        removeButton?.();
+        removeButton = addHeaderBarButton("pin-dms", {
+            icon: "icons/Pin.svg", tooltip: "Pinned DMs",
+            onClick({ action }) {
+                const owner = currentUserId();
+                if (!action) {
+                    panelOwner = panelOwner === owner ? "" : owner;
+                    return renderPins();
+                }
+                if (owner !== panelOwner) return renderPins();
+                if (action === "next" || action === "previous") {
+                    page += action === "next" ? 1 : -1;
+                    return renderPins();
+                }
+                if (action === "add") return openCategoryModal();
+                const [command, id] = action.split(":");
+                if (command === "open") {
+                    const channel = ChannelStore.getChannel(id);
+                    if (isPinned(id) && (channel?.type === 1 || channel?.type === 3) && openChannel?.(id, null)) {
+                        panelOwner = "";
+                    }
+                    return renderPins();
+                }
+                const categories = [...getCategories()];
+                const index = categories.findIndex(c => c.id === id);
+                const category = categories[index];
+                if (!category) return;
+                if (command === "edit") return openCategoryModal(undefined, category);
+                if (command === "delete") {
+                    confirmAction({
+                        title: "Delete Category",
+                        body: `Delete "${category.name}" and unpin its DMs?`,
+                        confirmText: "Delete",
+                        onConfirm() {
+                            if (!stopped && owner === currentUserId()) saveCategories(getCategories().filter(c => c.id !== id));
+                        },
+                    });
+                    return;
+                }
+                if (command === "toggle") {
+                    categories[index] = { ...category, collapsed: !category.collapsed };
+                } else if (command === "up" || command === "down") {
+                    const next = index + (command === "up" ? -1 : 1);
+                    if (!categories[next]) return;
+                    [categories[index], categories[next]] = [categories[next], category];
+                } else return;
+                saveCategories(categories);
+            },
+        });
 
         const meId = UserStore.getCurrentUser()?.id;
         if (typeof meId === "string" && meId) {
             void migratePinsForUser(meId);
         }
-
-        cleanups.push(registerStyle(STYLE_ID, STYLE_CSS));
     },
 
     stop() {
         stopped = true;
-        cleanups.splice(0).forEach(fn => fn());
+        panelOwner = "";
+        latest.clear();
+        removeButton?.();
+        removeButton = undefined;
     },
 
     gateway: {
         READY(data: { user?: { id?: string } }) {
+            latest.clear();
+            panelOwner = "";
+            renderPins();
+            refreshMemberListDecorators();
             if (typeof data?.user?.id === "string" && data.user.id) {
                 void migratePinsForUser(data.user.id);
             }
+        },
+        MESSAGE_CREATE({ guild_id, channel_id, id }) {
+            if (guild_id || !channel_id || !id || !isPinned(channel_id)) return;
+            const next = String(id).padStart(20, "0");
+            if (next <= (latest.get(channel_id) ?? "")) return;
+            latest.set(channel_id, next);
+            if (panelOwner && settings.store.pinOrder !== PinOrder.Custom) renderPins();
+        },
+        CHANNEL_CREATE: refreshPinnedChannel,
+        CHANNEL_UPDATE: refreshPinnedChannel,
+        CHANNEL_DELETE({ id }) {
+            latest.delete(id);
+            refreshPinnedChannel({ id });
         },
     },
 });

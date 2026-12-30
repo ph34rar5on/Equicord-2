@@ -328,6 +328,10 @@ extern "C-unwind" fn render_detour(view: *const u8, context: *mut c_void) -> *mu
     node
 }
 
+pub(crate) fn rendered_user() -> Option<u64> {
+    PROFILE.with_borrow(|profile| profile.as_ref().map(|(user, _)| *user))
+}
+
 fn badge_arg(index: usize) -> Option<String> {
     let index = index.checked_sub(FIRST_INDEX)?;
     row::slot_arg(index / row::MOST_SHOWN_BADGES, index % row::MOST_SHOWN_BADGES)
@@ -372,6 +376,10 @@ pub fn mouse_input(position: [f32; 2], right_click: bool) {
 
 pub fn install(image: &Image) -> Result<(), String> {
     let found = locate(image)?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Err(err) = crate::patches::better_blocked_users::install(image, found.render) {
+        crate::log(&format!("BetterBlockedUsers: {err}"));
+    }
     USER_OFFSET.store(found.user_offset, Ordering::Relaxed);
     for (name, target, count, detour, tramp) in [
         (
@@ -403,6 +411,9 @@ pub fn install(image: &Image) -> Result<(), String> {
         unsafe { Hook::install(target, detour, tramp) }
             .map(drop)
             .map_err(|err| format!("full profile badge {name} hook failed: {err}"))?;
+    }
+    if let Err(err) = crate::patches::better_mutual_servers::install(image, found.render) {
+        crate::log(&format!("BetterMutualServers: {err}"));
     }
     Ok(())
 }

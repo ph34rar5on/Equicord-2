@@ -1,8 +1,9 @@
 import * as DataStore from "@api/DataStore";
-import { pickJson, saveJson } from "@api/Files";
+import { pickFiles, pickJson, saveBytes, saveJson } from "@api/Files";
+import { canvas, decode, encodeGif, encodePng, thumbnail } from "@api/Images";
 import { definePluginSettings } from "@api/Settings";
 import { EquicordDevs } from "@utils/constants";
-import { confirmAction } from "@utils/modal";
+import { confirmAction, openModal } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -150,12 +151,6 @@ function decodeDataUrlInfo(dataUrl: string): { mime: string; bytes: Uint8Array; 
     }
 }
 
-function signatureForDataUrl(dataUrl: string): { mime: string; sig: string; } | null {
-    const info = decodeDataUrlInfo(dataUrl);
-    if (!info) return null;
-    return { mime: info.mime, sig: `${info.bytes.length}:${sha256Hex(info.bytes)}` };
-}
-
 function byRecency(entries: Entry[]): Entry[] {
     return [...entries].sort((a, b) => (b.used ?? b.added) - (a.used ?? a.added));
 }
@@ -201,30 +196,32 @@ function recordApplied(kind: Kind, id: string | null): Promise<void> {
     });
 }
 
-function addDataUrl(dataUrl: string, kind: Kind, group: Group, limit: number, nameHint?: string): Promise<Entry | null> {
+function addDataUrl(url: string, kind: Kind, group: Group, limit: number, nameHint?: string, sourceId?: string): Promise<Entry | null> {
     return queued(async () => {
-        const sigInfo = signatureForDataUrl(dataUrl);
-        if (!sigInfo) return null;
-        const { mime, sig } = sigInfo;
+        const info = decodeDataUrlInfo(url);
+        if (!info) return null;
+        const { mime, bytes } = info;
+        const sig = `${bytes.length}:${sha256Hex(bytes)}`;
         const stored = await readIndex();
         const sameShelf = (entry: Entry) => entry.kind === kind && entry.group === group;
 
         const known = stored.find(entry => sameShelf(entry) && entry.sig === sig);
-        if (known) {
-            known.used = Date.now();
-            await writeIndex(byRecency(stored));
-            return known;
-        }
+        if (known) return known;
 
+        const from = sourceId ? stored.find(item => item.id === sourceId)?.sig : undefined;
+        const replaced = new Set(from ? stored.filter(item => sameShelf(item) && item.from === from && !item.pinned) : []);
         const id = makeId();
         const ext = EXTENSIONS[mime] ?? "png";
-        const name = nameHint || `${kind.toLowerCase()}-${new Date().toISOString().slice(0, 10)}.${ext}`;
-        await libraryStore.setMany([[fileKey(id), dataUrl], [thumbKey(id), dataUrl]]);
+        const name = group === "cropped"
+            ? `${(nameHint ?? "picture").replace(/\.[^.]+$/, "")} (cropped).${ext}`
+            : nameHint || `${kind.toLowerCase()}-${new Date().toISOString().slice(0, 10)}.${ext}`;
+        const thumb = dataUrl(await thumbnail(bytes, 160), "image/webp");
+        await libraryStore.setMany([[fileKey(id), url], [thumbKey(id), thumb]]);
 
-        const entry: Entry = { id, name, type: mime, kind, group, sig, added: Date.now() };
-        const { kept, dropped } = trim([entry, ...stored], limit);
+        const entry: Entry = { id, name, type: mime, kind, group, sig, added: Date.now(), from };
+        const { kept, dropped } = trim([entry, ...stored.filter(other => !replaced.has(other))], limit);
         await writeIndex(kept);
-        await forgetBlobs(dropped.map(other => other.id));
+        await forgetBlobs([...dropped, ...replaced].map(other => other.id));
         return entry;
     });
 }
@@ -347,10 +344,10 @@ async function importLibrary(): Promise<void> {
     }
 }
 
-function handleCapturedImage(dataUrl: string, kind: Kind, trackApplied: boolean): void {
+function handleCapturedImage(dataUrl: string, kind: Kind, trackApplied: boolean, source?: Entry): void {
     if (!settings.store.saveCropped) return;
     const run = () => {
-        void addDataUrl(dataUrl, kind, "cropped", settings.store.librarySize)
+        void addDataUrl(dataUrl, kind, "cropped", settings.store.librarySize, source?.name, source?.id)
             .then(entry => {
                 if (entry && trackApplied) {
                     return recordApplied(kind, entry.id);
@@ -372,7 +369,282 @@ function handleCapturedImage(dataUrl: string, kind: Kind, trackApplied: boolean)
     });
 }
 
+function dataUrl(bytes: Uint8Array, mime: string) {
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return `data:${mime};base64,${btoa(binary)}`;
+}
+
+async function openShelf(kind: Kind) {
+    function readShelf(group: Group) {
+        return queued(async () => {
+            const entries = (await readIndex())
+                .filter(item => item.kind === kind && item.group === group)
+                .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) || (b.used ?? b.added) - (a.used ?? a.added));
+            const worn = (await libraryStore.get<(string | null)[]>(historyKey(kind)))?.[0];
+            const thumbs = new Map<string, string>();
+            for (const { id, type } of entries) {
+                let thumb = await libraryStore.get<string>(thumbKey(id));
+                if (!isDataUrl(thumb)) continue;
+                if (!thumb.startsWith("data:image/webp;base64,") || (type === "image/webp" && thumb === await libraryStore.get(fileKey(id)))) {
+                    const info = decodeDataUrlInfo(thumb);
+                    if (!info) continue;
+                    const preview = await thumbnail(info.bytes, 160).catch(() => null);
+                    if (!preview) continue;
+                    thumb = dataUrl(preview, "image/webp");
+                    await libraryStore.set(thumbKey(id), thumb);
+                }
+                if (thumb.length <= 160 * 1024) thumbs.set(id, thumb);
+            }
+            return { entries, thumbs, worn, group };
+        });
+    }
+    let current = await readShelf("original");
+    let search = "";
+    let removing: string | undefined;
+    let entry: Entry | undefined;
+    let frames: Equicord.ImageFrame[] = [];
+    let zoom = 100, x = 0, y = 0;
+    let rotation: 0 | 90 | 180 | 270 = 0;
+    let revision = 0;
+    let saving = false;
+    let previewTimer: number | undefined;
+    const ratio = kind.includes("BANNER") ? 2.5 : 1;
+
+    function shelf(): Equicord.UiNode {
+        const { entries: items, thumbs, worn, group } = current;
+        const query = search.trim().toLowerCase();
+        const shown = items.filter(item => item.name.toLowerCase().includes(query));
+        const children: Equicord.UiNode[] = [{
+            type: "row", gap: 6, wrap: true, children: [
+                { type: "button", id: "original", action: "original", label: "Originals", variant: group === "original" ? "primary" : "secondary" },
+                { type: "button", id: "cropped", action: "cropped", label: "Cropped " + kindName(kind), variant: group === "cropped" ? "primary" : "secondary" },
+                { type: "button", id: "pick", action: "pick", label: "Add Original", variant: "secondary" },
+            ],
+        }];
+        if (items.length > 12 || search) {
+            children.push({ type: "input", id: "search", action: "search", value: search, placeholder: "Search saved pictures" });
+        }
+        children.push({ type: "text", color: "muted", text: query ? `${shown.length} of ${items.length}` : `${items.length} kept` });
+        for (const { id, name, pinned } of shown) {
+            const confirm = removing === id;
+            children.push({
+                type: "row", gap: 6, wrap: true, children: [
+                    {
+                        type: "button", id, action: "edit:" + id, label: name, image: thumbs.get(id), imageSize: 64, variant: "secondary",
+                        tooltip: id === worn ? name + "\nYou are wearing this" : name,
+                    },
+                    { type: "button", id: "pin:" + id, action: confirm ? "cancel" : "pin:" + id, label: confirm ? "Cancel" : pinned ? "Unpin" : "Pin", size: "small", variant: "secondary" },
+                    { type: "button", id: "remove:" + id, action: (confirm ? "delete:" : "remove:") + id, label: confirm ? "Confirm removal" : "Remove", size: "small", variant: confirm ? "danger" : "secondary" },
+                ],
+            });
+        }
+        return { type: "scroll", id: "saved-" + group, maxHeight: 420, gap: 6, children };
+    }
+
+    function crop(image: Equicord.ImageFrame, width: number) {
+        const height = Math.round(width / ratio);
+        const sideways = rotation === 90 || rotation === 270;
+        const w = sideways ? image.height : image.width;
+        const h = sideways ? image.width : image.height;
+        const scale = Math.max(width / w, height / h) * zoom / 100;
+        const scaledWidth = Math.ceil(w * scale);
+        const scaledHeight = Math.ceil(h * scale);
+        return canvas(width, height, [{
+            image, width: scaledWidth, height: scaledHeight, rotate: rotation,
+            x: Math.round((width - scaledWidth) * (x + 100) / 200),
+            y: Math.round((height - scaledHeight) * (y + 100) / 200),
+        }]);
+    }
+
+    async function preview() {
+        const ticket = ++revision;
+        const png = await encodePng(await crop(frames[0], 256));
+        if (ticket !== revision) return;
+        const children: Equicord.UiNode[] = [{
+            type: "image", src: dataUrl(png, "image/png"), width: 256, height: Math.round(256 / ratio),
+        }];
+        for (const [id, label, value, markers] of [
+            ["zoom", "Zoom", zoom, [100, 150, 200, 300, 400]],
+            ["x", "Horizontal", x, [-100, 0, 100]],
+            ["y", "Vertical", y, [-100, 0, 100]],
+        ] as const) {
+            children.push({ type: "text", text: label }, { type: "slider", id, action: id, value, markers, stickToMarkers: false });
+        }
+        modal.update({
+            body: { type: "stack", gap: 6, children },
+            footer: [{ label: "Back", action: "back" }, { label: "Rotate", action: "rotate" }, { label: "Save As", action: "save" }],
+        });
+    }
+
+    const modal = openModal({
+        title: "Saved " + kindName(kind),
+        body: shelf(),
+        onClose() {
+            clearTimeout(previewTimer);
+            revision++;
+        },
+        async onAction(action, value) {
+            if (saving) return;
+            clearTimeout(previewTimer);
+            try {
+                if (action === "original" || action === "cropped" || action === "search" || action === "cancel") {
+                    const ticket = ++revision;
+                    removing = undefined;
+                    if (action === "search") search = String(value ?? "");
+                    if (action === "original" || action === "cropped") {
+                        const next = await readShelf(action);
+                        if (ticket !== revision) return;
+                        current = next;
+                        search = "";
+                    }
+                    modal.update({ body: shelf() });
+                    return;
+                }
+                if (action.startsWith("pin:") || action.startsWith("remove:") || action.startsWith("delete:")) {
+                    const [operation, id] = action.split(":");
+                    if (!current.entries.some(item => item.id === id)) return;
+                    const ticket = ++revision;
+                    if (operation === "remove") {
+                        removing = id;
+                    } else {
+                        if (operation === "delete" && removing !== id) return;
+                        removing = undefined;
+                        await queued(async () => {
+                            const stored = await readIndex();
+                            const item = stored.find(other => other.kind === kind && other.id === id);
+                            if (!item) return;
+                            if (operation === "pin") {
+                                item.pinned = !item.pinned;
+                                await writeIndex(stored);
+                            } else {
+                                await writeIndex(stored.filter(other => other !== item));
+                                await forgetBlobs([id]);
+                            }
+                        });
+                        const next = await readShelf(current.group);
+                        if (ticket !== revision) return;
+                        current = next;
+                    }
+                    if (ticket === revision) modal.update({ body: shelf() });
+                    return;
+                }
+                if (action === "back") {
+                    const ticket = ++revision;
+                    const next = await readShelf(entry?.group ?? current.group);
+                    if (ticket !== revision) return;
+                    frames = [];
+                    entry = undefined;
+                    current = next;
+                    modal.update({ body: shelf(), footer: [] });
+                    return;
+                }
+                if (action === "pick" || action.startsWith("edit:")) {
+                    removing = undefined;
+                    const ticket = ++revision;
+                    let selected = current.entries.find(item => item.id === action.slice(5));
+                    let bytes: Uint8Array | undefined;
+                    let name = "", mime = "";
+                    if (action === "pick") {
+                        const file = (await pickFiles({ accept: ".png,.jpg,.jpeg,.gif,.webp" }))?.[0];
+                        if (!file || ticket !== revision) return;
+                        name = file.name;
+                        const extension = name.toLowerCase().split(".").pop()?.replace("jpeg", "jpg");
+                        mime = Object.keys(EXTENSIONS).find(type => EXTENSIONS[type] === extension) ?? "";
+                        if (!mime) return;
+                        bytes = file.bytes;
+                    } else if (selected) {
+                        const original = await libraryStore.get<string>(fileKey(selected.id));
+                        if (isDataUrl(original)) bytes = decodeDataUrlInfo(original)?.bytes;
+                    }
+                    if (!bytes || ticket !== revision) return;
+                    const decoded = await decode(bytes);
+                    if (!decoded.length || ticket !== revision) return;
+                    if (mime) selected = await addDataUrl(dataUrl(bytes, mime), kind, "original", settings.store.librarySize, name) ?? undefined;
+                    if (!selected || ticket !== revision) return;
+                    if (action.startsWith("edit:")) {
+                        const id = selected.id;
+                        await queued(async () => {
+                            const stored = await readIndex();
+                            const picked = stored.find(item => item.id === id);
+                            if (!picked) return;
+                            picked.used = Date.now();
+                            await writeIndex(byRecency(stored));
+                        });
+                        if (ticket !== revision) return;
+                    }
+                    if (action === "pick") search = "";
+                    entry = selected;
+                    frames = decoded;
+                    const saved = settings.store.rememberCrop ? entry.crop : undefined;
+                    zoom = Math.max(100, Math.min(400, Number(saved?.zoomRatio) * 100 || 100));
+                    x = Math.max(-100, Math.min(100, Number(saved?.offsetRatio?.x) * 100 || 0));
+                    y = Math.max(-100, Math.min(100, Number(saved?.offsetRatio?.y) * 100 || 0));
+                    rotation = ([90, 180, 270] as const).find(n => n === saved?.imageRotation) ?? 0;
+                } else if (!entry) return;
+                else if (action === "zoom") zoom = Number(value);
+                else if (action === "x") x = Number(value);
+                else if (action === "y") y = Number(value);
+                else if (action === "rotate") rotation = ((rotation + 90) % 360) as typeof rotation;
+                else if (action === "save") {
+                    saving = true;
+                    try {
+                        const output: Equicord.ImageFrame[] = [];
+                        const ticket = ++revision;
+                        const width = Math.min(ratio === 1 ? 512 : 1000, Math.floor(4000 * Math.sqrt(ratio / frames.length)));
+                        for (const frame of frames) {
+                            if (ticket !== revision) return;
+                            const rendered = await crop(frame, width);
+                            rendered.delay = frame.delay;
+                            output.push(rendered);
+                        }
+                        const animated = output.length > 1;
+                        const bytes = animated ? await encodeGif(output) : await encodePng(output[0]);
+                        if (ticket !== revision || !await saveBytes(kind.toLowerCase() + (animated ? ".gif" : ".png"), bytes)) return;
+                        const id = entry.id;
+                        if (settings.store.rememberCrop) await queued(async () => {
+                            const stored = await readIndex();
+                            const source = stored.find(item => item.id === id);
+                            if (!source) return;
+                            source.crop = { zoomRatio: zoom / 100, imageRotation: rotation, offsetRatio: { x: x / 100, y: y / 100 } };
+                            await writeIndex(stored);
+                        });
+                        modal.close();
+                        if (entry.group === "original") handleCapturedImage(dataUrl(bytes, animated ? "image/gif" : "image/png"), kind, false, entry);
+                    } finally {
+                        saving = false;
+                    }
+                    return;
+                } else return;
+                if (action === "zoom" || action === "x" || action === "y") {
+                    revision++;
+                    previewTimer = setTimeout(() => {
+                        void preview().catch(() => showToast?.("Could not preview this crop.", "danger"));
+                    }, 90);
+                } else await preview();
+            } catch {
+                showToast?.("Could not process this image.", "danger");
+            }
+        },
+    });
+}
+
 const settings = definePluginSettings({
+    pictures: {
+        type: OptionType.COMPONENT,
+        displayName: "Saved Pictures",
+        render(): Equicord.UiNode {
+            return {
+                type: "row", wrap: true, gap: 6,
+                children: Object.entries(KIND_NAMES).map(([id, name]) => ({
+                    type: "button", id, label: name[0].toUpperCase() + name.slice(1), action: id, size: "small",
+                })),
+            };
+        },
+        onAction(action) {
+            if (Object.hasOwn(KIND_NAMES, action)) void openShelf(action);
+        },
+    },
     librarySize: {
         type: OptionType.SLIDER,
         description: "How many pictures to keep on each shelf.",
@@ -477,7 +749,7 @@ const GUILD_PATCH_RE = /^\/guilds\/\d+(?:\?|$)/;
 
 definePlugin({
     name: "BetterImageEditor",
-    description: "Keeps a shelf of your pictures in the avatar and banner editor, and remembers how you cropped each one.",
+    description: "Save pictures, reopen previous crops and export avatars and banners.",
     authors: [EquicordDevs.heart_menace],
     settings,
 

@@ -1,7 +1,11 @@
-import { definePluginSettings } from "@api/Settings";
-import { MessageStore, RelationshipStore } from "@api/Stores";
+import { definePluginSettings, migratePluginSetting, Settings } from "@api/Settings";
+import { MessageStore, RelationshipStore, UserStore } from "@api/Stores";
+import { containsBlockedKeywords } from "@utils/blockedKeywords";
 import { Devs, EquicordDevs } from "@utils/constants";
+import { historyFilter } from "@utils/historyFilter";
 import definePlugin, { OptionType } from "@utils/types";
+
+migratePluginSetting("NoBlockedMessages", "disableNotifications", "ignoreMessages");
 
 const settings = definePluginSettings({
     alsoHideIgnoredUsers: {
@@ -9,35 +13,41 @@ const settings = definePluginSettings({
         description: "Also hide messages from ignored users.",
         default: true,
         restartNeeded: false,
+        onChange: () => history.refresh(),
     },
     disableNotifications: {
         type: OptionType.BOOLEAN,
         description: "Hide new message notifications for blocked users. Always true if \"Default Hide Users\" is enabled below and the user triggering the notification is not exempted in \"Override Users\".",
         default: false,
         restartNeeded: false,
+        onChange: () => history.refresh(),
     },
     allowAutoModMessages: {
         type: OptionType.BOOLEAN,
         description: "Allow messages sent by AutoMod to bypass filtering.",
         default: true,
         restartNeeded: false,
+        onChange: () => history.refresh(),
     },
     hideBlockedUserReplies: {
         type: OptionType.BOOLEAN,
         description: "Hide replies to blocked users.",
         default: false,
         restartNeeded: false,
+        onChange: () => history.refresh(),
     },
     defaultHideUsers: {
         type: OptionType.BOOLEAN,
         description: "If enabled, messages from blocked users will be completely hidden and any messages from user IDs in the override list will be collapsed (default Discord behavior) instead. If disabled, messages from blocked users will be collapsed and any messages from user IDs in the override list will be completely hidden instead.",
         default: true,
         restartNeeded: false,
+        onChange: () => history.refresh(),
     },
     overrideUsers: {
         type: OptionType.STRING,
         description: "Comma separated list of user IDs which will be hidden or collapsed instead of the default behavior selected above.",
         restartNeeded: false,
+        onChange: () => history.refresh(),
         default: "",
     },
 });
@@ -111,86 +121,76 @@ function resolveAuthorId(msg: Record<string, any>): string | undefined {
     return undefined;
 }
 
-function resolveReferenceAuthorId(msg: Record<string, any>): string | undefined {
-    if (typeof msg.referenced_message?.author?.id === "string") {
-        return msg.referenced_message.author.id;
-    }
+function referencedMessage(msg: Record<string, any>) {
+    if (msg.referenced_message) return msg.referenced_message;
     const ref = msg.message_reference;
-    if (typeof ref?.message_id === "string") {
-        const cached = messageAuthors.get(ref.message_id);
-        if (cached) return cached;
-        const refChan = typeof ref.channel_id === "string" ? ref.channel_id : msg.channel_id;
-        if (typeof refChan === "string") {
-            const stored = MessageStore.getMessage(refChan, ref.message_id);
-            if (typeof stored?.author?.id === "string") return stored.author.id;
-        }
-    }
-    return undefined;
+    if (typeof ref?.message_id !== "string") return;
+    const channel = ref.channel_id ?? msg.channel_id;
+    const stored = typeof channel === "string" ? MessageStore.getMessage(channel, ref.message_id) : undefined;
+    if (stored) return stored;
+    const id = messageAuthors.get(ref.message_id);
+    if (id) return { author: { id } };
 }
 
-function evaluateMessage(msg: Record<string, any>): { suppressed: boolean; hide: boolean } {
+function evaluateMessage(msg: Record<string, any>, includeKeywords: boolean): { suppressed: boolean; hide: boolean } {
     const authorId = resolveAuthorId(msg);
     const interactionUserId: string | undefined = msg.interaction?.user?.id ?? msg.interaction_metadata?.user?.id;
 
     let prefixCmdAuthorId: string | undefined;
     if (msg.author?.bot && msg.message_reference?.message_id) {
-        prefixCmdAuthorId = resolveReferenceAuthorId(msg);
+        prefixCmdAuthorId = referencedMessage(msg)?.author?.id;
     }
 
+    const keywords = Settings.plugins.BlockKeywords;
+    const blockedContent = includeKeywords && keywords?.enabled && keywords.ignoreBlockedMessages !== false
+        && authorId !== UserStore.getCurrentUser()?.id && containsBlockedKeywords(msg, keywords);
+    const blockedAuthor = blockedContent || isUserSuppressed(authorId);
     const suppressed =
-        isUserSuppressed(authorId) ||
+        blockedAuthor ||
         isUserSuppressed(interactionUserId) ||
         isUserSuppressed(prefixCmdAuthorId);
 
     const hide =
-        (isUserSuppressed(authorId) && !keepSuppressedMessage(authorId!)) ||
+        (blockedAuthor && !keepSuppressedMessage(authorId ?? "")) ||
         (isUserSuppressed(interactionUserId) && !keepSuppressedMessage(interactionUserId!)) ||
         (isUserSuppressed(prefixCmdAuthorId) && !keepSuppressedMessage(prefixCmdAuthorId!));
 
     return { suppressed, hide };
 }
 
-function shouldHideMessage(msg: Record<string, any>, isNewMessage: boolean): boolean {
+function shouldHideMessage(msg: Record<string, any>, isNewMessage: boolean, includeKeywords = true): boolean {
     if (!msg) return false;
     if (msg.type === 24 && settings.store.allowAutoModMessages) return false;
 
     // Thread starter message (type 21): attribute to the actual referenced starter message if available
     if (msg.type === 21) {
-        const starter = msg.referenced_message
-            ?? (msg.message_reference?.message_id
-                ? MessageStore.getMessage(
-                    String(msg.message_reference.channel_id ?? msg.channel_id ?? ""),
-                    String(msg.message_reference.message_id),
-                )
-                : undefined);
+        const starter = referencedMessage(msg);
         if (starter && typeof starter === "object") {
-            const starterEval = evaluateMessage(starter);
+            const starterEval = evaluateMessage(starter, includeKeywords);
             return starterEval.suppressed && (starterEval.hide || (isNewMessage && settings.store.disableNotifications));
         }
     }
 
-    const own = evaluateMessage(msg);
+    const own = evaluateMessage(msg, includeKeywords);
     if (own.suppressed) {
         return own.hide || (isNewMessage && settings.store.disableNotifications);
     }
 
     if (settings.store.hideBlockedUserReplies) {
-        const refMsg = msg.referenced_message;
+        const refMsg = referencedMessage(msg);
         if (refMsg && typeof refMsg === "object") {
-            const refEval = evaluateMessage(refMsg);
+            const refEval = evaluateMessage(refMsg, includeKeywords);
             if (refEval.suppressed) {
                 return refEval.hide || (isNewMessage && settings.store.disableNotifications);
-            }
-        } else if (msg.message_reference?.message_id) {
-            const refAuthorId = resolveReferenceAuthorId(msg);
-            if (isUserSuppressed(refAuthorId)) {
-                return !keepSuppressedMessage(refAuthorId!) || (isNewMessage && settings.store.disableNotifications);
             }
         }
     }
 
     return false;
 }
+
+// BlockKeywords owns its own history flag and clears it independently on unload.
+const history = historyFilter("__equicordBlockedHidden", message => shouldHideMessage(message, false, false));
 
 definePlugin({
     name: "NoBlockedMessages",
@@ -208,38 +208,54 @@ definePlugin({
         for (const rel of RelationshipStore.getBlocked()) {
             recordRelationship(rel);
         }
+        history.start();
     },
 
     stop() {
+        history.stop();
         blockedUsers.clear();
         ignoredUsers.clear();
         messageAuthors.clear();
     },
 
     gateway: {
+        ...history.events,
         READY(data: { relationships?: RelationshipEntry[] }) {
+            history.clear();
+            messageAuthors.clear();
             blockedUsers.clear();
             ignoredUsers.clear();
             if (Array.isArray(data?.relationships)) {
                 for (const rel of data.relationships) recordRelationship(rel);
             }
+            history.scan();
         },
         RELATIONSHIP_ADD(data: RelationshipEntry) {
             if (data) recordRelationship(data);
+            history.refresh();
         },
         RELATIONSHIP_UPDATE(data: RelationshipEntry) {
             if (data) recordRelationship(data);
+            history.refresh();
         },
         RELATIONSHIP_REMOVE(data: RelationshipEntry) {
             const id = data?.id ?? data?.user?.id;
             if (typeof id === "string") {
                 blockedUsers.delete(id);
                 ignoredUsers.delete(id);
+                history.refresh();
             }
         },
         MESSAGE_DELETE(data: { id?: string }) {
             if (typeof data?.id === "string") messageAuthors.delete(data.id);
         },
+        MESSAGE_DELETE_BULK(data: { ids?: string[] }) {
+            if (Array.isArray(data?.ids)) for (const id of data.ids) messageAuthors.delete(id);
+        },
+    },
+
+    renderMessageAccessory({ message }) {
+        if (shouldHideMessage(message, false)) return { type: "hide_message" };
     },
 
     gatewayBefore: {

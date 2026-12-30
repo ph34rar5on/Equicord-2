@@ -1,3 +1,4 @@
+import { updateMessage } from "@api/MessageUpdater";
 import { MessageStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin from "@utils/types";
@@ -6,27 +7,37 @@ const SIMPLE_EMBED_TYPES = new Set(["image", "gifv", "video"]);
 const SINGLE_URL_RE = /^https?:\/\/\S+$/i;
 const IMAGE_URL_RE = /^https?:\/\/\S+\.(?:png|jpe?g|gif|webp|avif)(?:\?\S*)?$/i;
 
-function keepImageLinkVisible(msg: Record<string, any>, allowCachedContent: boolean) {
+function keepImageLinkVisible(msg: Record<string, any>, partial: boolean) {
     if (!msg || typeof msg !== "object") return;
-    if (!Array.isArray(msg.embeds) || msg.embeds.length === 0) return;
-
-    let content = typeof msg.content === "string" ? msg.content : undefined;
-    if (content === undefined && allowCachedContent && msg.channel_id && msg.id) {
-        const cached = MessageStore.getMessage(String(msg.channel_id), String(msg.id));
-        if (typeof cached?.content === "string") content = cached.content;
-    }
+    if (msg.embeds === undefined && msg.content === undefined) return;
+    const cached = partial && msg.channel_id && msg.id && (msg.content === undefined || msg.embeds === undefined)
+        ? MessageStore.getMessage(String(msg.channel_id), String(msg.id)) : undefined;
+    const content = msg.content === undefined ? cached?.content : msg.content;
     if (typeof content !== "string" || content.endsWith("\u200b")) return;
 
     const trimmed = content.trim();
     const tokens = trimmed ? trimmed.split(/\s+/) : [];
+    const embeds = msg.embeds === undefined
+        ? cached?.embeds?.filter((embed: { url?: string; }) => embed.url && tokens.includes(embed.url))
+        : msg.embeds;
+    if (!Array.isArray(embeds) || !embeds.length) return;
     const onlyLinks = tokens.length > 0 && tokens.every(tok => SINGLE_URL_RE.test(tok));
-    const hasInlineEmbed = msg.embeds.some((e: any) => SIMPLE_EMBED_TYPES.has(String(e?.type ?? "")));
+    const hasInlineEmbed = embeds.some(e => SIMPLE_EMBED_TYPES.has(String(e?.type ?? "")));
     if (!IMAGE_URL_RE.test(trimmed) && !(hasInlineEmbed && onlyLinks)) return;
 
-    // Discord hides message text when content equals the sole inline media embed URL;
-    // appending a zero-width space keeps the link visibly rendered above the embed.
     msg.content = `${content}\u200b`;
     return msg;
+}
+
+function showLinks(message: Record<string, any>, partial: boolean) {
+    let changed = keepImageLinkVisible(message, partial);
+    if (keepImageLinkVisible(message.referenced_message, false)) changed = message;
+    if (Array.isArray(message.message_snapshots)) {
+        for (const snapshot of message.message_snapshots) {
+            if (keepImageLinkVisible(snapshot?.message, false)) changed = message;
+        }
+    }
+    return changed;
 }
 
 definePlugin({
@@ -36,12 +47,21 @@ definePlugin({
     isVencord: true,
     tags: ["Media", "Appearance"],
 
+    gateway: {
+        "equicord:messages-loaded"({ channelId }: { channelId: string; }) {
+            for (const message of MessageStore.getMessages(channelId, 256)) {
+                if (!showLinks(message, false)) continue;
+                const { content, referenced_message, message_snapshots } = message;
+                updateMessage(channelId, message.id, { content, referenced_message, message_snapshots });
+            }
+        },
+    },
     gatewayBefore: {
         MESSAGE_CREATE(msg: Record<string, any>) {
-            return keepImageLinkVisible(msg, false);
+            return showLinks(msg, false);
         },
         MESSAGE_UPDATE(msg: Record<string, any>) {
-            return keepImageLinkVisible(msg, true);
+            return showLinks(msg, true);
         },
     },
 });

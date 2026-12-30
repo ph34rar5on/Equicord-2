@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::api::{settings_model, styles};
@@ -164,17 +164,12 @@ static CACHED: [AtomicPtr<CachedTheme>; 8] = [const { AtomicPtr::new(core::ptr::
 static NEXT_CACHED: AtomicUsize = AtomicUsize::new(0);
 static REBUILD_LOCK: Mutex<()> = Mutex::new(());
 
-static DELETED_TEXT_REV: AtomicU64 = AtomicU64::new(u64::MAX);
-static DELETED_TEXT_THEME: AtomicPtr<ManaTheme> = AtomicPtr::new(core::ptr::null_mut());
-static DELETED_TEXT_LOCK: Mutex<()> = Mutex::new(());
-
 type Leaked = Mutex<Option<HashMap<u64, usize>>>;
 static LEAKED_STATICS: Leaked = Mutex::new(None);
 static LEAKED_THEMES: Leaked = Mutex::new(None);
 static LEAKED_PALETTES: Leaked = Mutex::new(None);
 
 thread_local! {
-    static DELETED_TEXT_OVERRIDE: Cell<bool> = const { Cell::new(false) };
     static DRAWN_ROOT: Cell<u64> = const { Cell::new(0) };
     static IN_OVERLAY: Cell<bool> = const { Cell::new(false) };
 }
@@ -204,17 +199,6 @@ extern "C" fn overlay_begin() {
         OVERLAY_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(root);
     }
     IN_OVERLAY.set(true);
-}
-
-/// Temporarily redirects `ManaTheme::current` and `MessageRowTheme::with_flags` on the calling
-/// thread to a danger-red text palette (`#f04747` / `#be3535`, matching Original Equicord's
-/// `deleteStyleText.css`) while `MessageRow::render` builds a deleted message row.
-pub fn set_deleted_text_override(active: bool) {
-    DELETED_TEXT_OVERRIDE.with(|flag| flag.set(active));
-}
-
-pub fn is_deleted_text_override() -> bool {
-    DELETED_TEXT_OVERRIDE.with(Cell::get)
 }
 
 fn rgb_f32_to_u24([r, g, b]: [f32; 3]) -> u32 {
@@ -537,6 +521,10 @@ pub fn locate_palette_mix(image: &Image) -> Result<(usize, usize, ThemeLayout), 
     }
 
     Err("could not resolve base_palette_for_theme and Palette::mix from theme_mix.rs".to_owned())
+}
+
+pub(crate) fn color_tokens() -> &'static [String] {
+    TOKEN_NAMES.get().map_or(&[], Vec::as_slice)
 }
 
 // Phoenix keeps its design token names in a sorted table with one name per palette slot.
@@ -930,7 +918,7 @@ fn rebuild_theme(orig: *const ManaTheme, orig_is_light: bool) -> *mut ManaTheme 
     let base_palette_fn: unsafe extern "C" fn(u8) -> *const u8 = unsafe { core::mem::transmute(base_fn_addr) };
     // SAFETY: `orig` is null or the live `&ManaTheme` returned by the trampoline.
     let orig_base = unsafe { orig.as_ref() }.map_or(u8::from(orig_is_light), |o| o.base_theme);
-    let token_names = TOKEN_NAMES.get().map_or(&[][..], Vec::as_slice);
+    let token_names = color_tokens();
     // SAFETY: caller ensures `base_palette_for_theme` accepts `u8` base enum `0..=3`.
     let Some((custom_static, base_theme)) =
         rebuild_static(orig_base, layout, token_names, |base| unsafe { base_palette_fn(base) })
@@ -966,11 +954,56 @@ fn rebuild_theme(orig: *const ManaTheme, orig_is_light: bool) -> *mut ManaTheme 
     unsafe { leak_once(&LEAKED_THEMES, custom_mana) as *const ManaTheme }.cast_mut()
 }
 
+const DANGER_TEXT_TOKENS: [&str; 3] = ["text-danger", "status-danger", "text-feedback-critical"];
+
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+pub(super) unsafe fn reply_body_color(app: *const c_void, deleted: bool) -> Option<[f32; 4]> {
+    // SAFETY: the style resolver borrows the app for the duration of the callback.
+    if !deleted {
+        return unsafe { active_token(app, "text-default") };
+    }
+    DANGER_TEXT_TOKENS
+        .iter()
+        .find_map(|name| unsafe { active_token(app, name) }.filter(|color| color[3] > 0.0))
+        .or(Some(super::plugin_modal::RED))
+}
+
 fn build_deleted_text_palette(src_palette: &[u8], layout: ThemeLayout, is_light: bool) -> Vec<u64> {
     let mut out = alloc_words(layout.palette_size);
     let out_bytes = words_bytes_mut(&mut out, layout.palette_size);
     out_bytes.copy_from_slice(src_palette);
 
+    // Phoenix builds without a token table still need the legacy palette.
+    let Some(names) = TOKEN_NAMES.get().filter(|names| !names.is_empty()) else {
+        tint_unnamed_palette(src_palette, out_bytes, layout, is_light);
+        return out;
+    };
+
+    // Prefer the active palette, including any user theme overrides.
+    let danger = DANGER_TEXT_TOKENS.iter().find_map(|name| {
+        let index = names.binary_search_by(|key| key.as_str().cmp(name)).ok()?;
+        if index >= layout.color_count() {
+            return None;
+        }
+        let rgba = read_u32_at(src_palette, index * 4);
+        (rgba & 255 != 0).then_some(rgba)
+    });
+    let danger_text = danger.unwrap_or_else(|| {
+        let [h, s, l, _] = super::plugin_modal::RED;
+        hsl_to_rgba_u32(h * 360.0, s, l, 255)
+    });
+    // The same row also paints dividers, timestamps and the hover toolbar.
+    if let Ok(index) = names.binary_search_by(|key| key.as_str().cmp("text-default"))
+        && index < layout.color_count()
+    {
+        let off = index * 4;
+        let alpha = read_u32_at(src_palette, off) as u8;
+        write_u32_at(out_bytes, off, (danger_text & !255) | u32::from(alpha));
+    }
+    out
+}
+
+fn tint_unnamed_palette(src_palette: &[u8], out_bytes: &mut [u8], layout: ThemeLayout, is_light: bool) {
     // Exact colors from Original Equicord's `deleteStyleText.css`:
     // --text-default / --text-muted / --interactive-icon-default: #f04747
     // --text-strong / --embed-title / --text-link: #be3535
@@ -1011,11 +1044,9 @@ fn build_deleted_text_palette(src_palette: &[u8], layout: ThemeLayout, is_light:
             }
         }
     }
-    out
 }
 
-/// Returns a cached leaked `&'static Palette` with neutral text/muted/link tokens remapped
-/// to Original Equicord's `#f04747` / `#be3535` danger red for deleted messages.
+/// Cache a copy with only the default message text token changed when available.
 pub fn deleted_text_palette(src: *const Palette, is_light: bool) -> *const Palette {
     static CACHE: Mutex<Option<HashMap<u64, usize>>> = Mutex::new(None);
     if src.is_null() {
@@ -1045,77 +1076,6 @@ pub fn deleted_text_palette(src: *const Palette, is_light: bool) -> *const Palet
     leaked_ptr.cast::<Palette>()
 }
 
-fn build_deleted_text_theme(active: *const ManaTheme) -> *mut ManaTheme {
-    if active.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: `active` is a live `&ManaTheme` from Phoenix or our cached theme.
-    let src = unsafe { &*active };
-    if src.base_static_theme.is_null() || src.palette_ptr.is_null() {
-        return core::ptr::null_mut();
-    }
-    let layout = current_layout();
-    let is_light = src.base_theme == 1;
-    let actual_base_ptr = match src.base_tag {
-        0 => src.base_static_theme.cast::<u8>(),
-        // SAFETY: when `base_tag == 1`, `base_static_theme` points to an `ArcInner<StaticTheme>` whose value starts at `+0x10`.
-        1 => unsafe { src.base_static_theme.cast::<u8>().add(0x10) },
-        _ => return core::ptr::null_mut(),
-    };
-    let actual_palette_ptr = match src.palette_tag {
-        0 => src.palette_ptr.cast::<u8>(),
-        // SAFETY: when `palette_tag == 1`, `palette_ptr` points to an `ArcInner<StaticTheme>` whose palette starts at `+0x10 + palette_offset`.
-        1 => unsafe { src.palette_ptr.cast::<u8>().add(0x10 + layout.palette_offset) },
-        // SAFETY: when `palette_tag == 2`, `palette_ptr` points to an `ArcInner<Palette>` whose value starts at `+0x10`.
-        2 => unsafe { src.palette_ptr.cast::<u8>().add(0x10) },
-        _ => return core::ptr::null_mut(),
-    };
-    let mut custom_static = copy_from_raw(actual_base_ptr, layout.static_theme_size);
-    // SAFETY: `actual_palette_ptr` points to a live `Palette` of `layout.palette_size` bytes.
-    let src_palette = unsafe { core::slice::from_raw_parts(actual_palette_ptr, layout.palette_size) };
-    let red_palette = build_deleted_text_palette(src_palette, layout, is_light);
-    words_bytes_mut(&mut custom_static, layout.static_theme_size)
-        [layout.palette_offset..layout.palette_offset + layout.palette_size]
-        .copy_from_slice(words_bytes(&red_palette, layout.palette_size));
-
-    let leaked_static_ptr = leak_words_once(&LEAKED_STATICS, custom_static, layout.static_theme_size);
-    let mut custom_mana = *src;
-    custom_mana.base_tag = 0;
-    custom_mana.base_static_theme = leaked_static_ptr.cast::<StaticTheme>();
-    custom_mana.palette_tag = 0;
-    // SAFETY: `leaked_static_ptr` owns `layout.static_theme_size` bytes with `palette` at `layout.palette_offset`.
-    custom_mana.palette_ptr = unsafe { leaked_static_ptr.add(layout.palette_offset) }.cast::<Palette>();
-    custom_mana.secondary_tag = usize::MAX;
-    custom_mana.secondary_ptr = 0;
-    custom_mana.gradient_tag = 2;
-    // SAFETY: `ManaTheme` has no padding and `LEAKED_THEMES` holds only `ManaTheme`s.
-    unsafe { leak_once(&LEAKED_THEMES, custom_mana) as *const ManaTheme }.cast_mut()
-}
-
-fn deleted_text_theme(active: *const ManaTheme, rev_key: u64) -> *const ManaTheme {
-    if DELETED_TEXT_REV.load(Ordering::Acquire) == rev_key {
-        let ptr = DELETED_TEXT_THEME.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            return ptr;
-        }
-    }
-    let _guard = DELETED_TEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if DELETED_TEXT_REV.load(Ordering::Acquire) == rev_key {
-        let ptr = DELETED_TEXT_THEME.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            return ptr;
-        }
-    }
-    let next = build_deleted_text_theme(active);
-    if !next.is_null() {
-        DELETED_TEXT_THEME.store(next, Ordering::Release);
-        DELETED_TEXT_REV.store(rev_key, Ordering::Release);
-        next
-    } else {
-        active
-    }
-}
-
 extern "C-unwind" fn mana_theme_current_detour(app: *const c_void, location: *const c_void) -> *const ManaTheme {
     let orig_fn: extern "C-unwind" fn(*const c_void, *const c_void) -> *const ManaTheme =
         unsafe { core::mem::transmute(CURRENT_TRAMP.load(Ordering::Acquire)) };
@@ -1136,7 +1096,6 @@ extern "C-unwind" fn mana_theme_wrapper_detour(app: *const c_void) -> *const Man
         || CACHED
             .iter()
             .any(|slot| unsafe { slot.load(Ordering::Acquire).as_ref() }.is_some_and(|c| c.theme == theme))
-        || theme == DELETED_TEXT_THEME.load(Ordering::Acquire).cast_const()
     {
         return theme;
     }
@@ -1157,24 +1116,27 @@ pub(super) unsafe fn active_token(app: *const c_void, token: &str) -> Option<[f3
     if app.is_null() || WRAPPER_TRAMP.load(Ordering::Acquire) == 0 {
         return None;
     }
+    // SAFETY: the checked wrapper returns the live theme for the borrowed app.
+    let theme = unsafe { mana_theme_wrapper_detour(app).as_ref() }?;
+    unsafe { palette_token(theme.palette_tag, theme.palette_ptr, token) }
+}
+
+pub(crate) unsafe fn palette_token(tag: u64, palette: *const Palette, token: &str) -> Option<[f32; 4]> {
     let index = TOKEN_NAMES
         .get()?
         .binary_search_by(|name| name.as_str().cmp(token))
         .ok()?;
-    // SAFETY: the checked wrapper returns the live theme for the borrowed app.
-    let theme = unsafe { mana_theme_wrapper_detour(app).as_ref() }?;
-    if theme.palette_tag > 2 || theme.palette_ptr.is_null() || index >= current_layout().color_count() {
+    if tag > 2 || palette.is_null() || index >= current_layout().color_count() {
         return None;
     }
-    // SAFETY: the named token is within the palette borrowed from the live theme.
-    let offset = match theme.palette_tag {
+    let offset = match tag {
         1 => 0x10 + current_layout().palette_offset,
         2 => 0x10,
         _ => 0,
     };
+    // SAFETY: the named token is within the palette borrowed from the live theme.
     let rgba = unsafe {
-        theme
-            .palette_ptr
+        palette
             .cast::<u8>()
             .add(offset + index * 4)
             .cast::<u32>()
@@ -1222,18 +1184,7 @@ fn themed(orig: *const ManaTheme) -> *const ManaTheme {
             )
         }
     };
-    let active = if active.is_null() { orig } else { active };
-
-    if DELETED_TEXT_OVERRIDE.with(Cell::get) {
-        let base_theme_byte = if !active.is_null() {
-            u64::from(unsafe { (*active).base_theme })
-        } else {
-            0
-        };
-        let key = (key.revision << 4) | (u64::from(orig_is_light) << 3) | (base_theme_byte & 0x7);
-        return deleted_text_theme(active, key);
-    }
-    active
+    if active.is_null() { orig } else { active }
 }
 
 fn on_setting_change(key: &str) {
@@ -1662,6 +1613,16 @@ mod tests {
     }
 
     #[test]
+    fn deleted_text_leaves_the_source_palette_unchanged() {
+        let layout = ThemeLayout::default_dev();
+        let mut source = vec![0; layout.palette_size];
+        write_u32_at(&mut source, 0, 0xcccc_ccff);
+        let deleted = build_deleted_text_palette(&source, layout, false);
+        assert_eq!(read_u32_at(words_bytes(&deleted, layout.palette_size), 0), 0xf047_47ff);
+        assert_eq!(read_u32_at(&source, 0), 0xcccc_ccff);
+    }
+
+    #[test]
     fn rebuilding_the_same_theme_returns_the_same_leaked_pointers() {
         let _lock = crate::api::settings_model::tests::LOCK
             .lock()
@@ -1692,10 +1653,6 @@ mod tests {
             assert_ne!(dark, light);
             assert_eq!(rebuild_theme(core::ptr::null(), false), dark);
             assert_eq!(rebuild_theme(core::ptr::null(), true), light);
-
-            let deleted = build_deleted_text_theme(dark);
-            assert!(!deleted.is_null());
-            assert_eq!(build_deleted_text_theme(dark), deleted);
 
             // SAFETY: `dark` points to a leaked `StaticTheme` with its palette at `layout.palette_offset`.
             let palette =
@@ -1833,6 +1790,15 @@ mod tests {
             let names = locate_token_names(&image, targets.layout.color_count())
                 .unwrap_or_else(|err| panic!("{variable}: {err}"));
             assert!(names.is_sorted() && names.iter().any(|name| name == "white"));
+            for token in [
+                "text-muted",
+                "interactive-icon-default",
+                "interactive-icon-hover",
+                "user-profile-overlay-background",
+                "user-profile-overlay-background-hover",
+            ] {
+                assert!(names.iter().any(|name| name == token), "{variable}: missing {token}");
+            }
             locate_view_render(&image, &ROOT_NAMES).unwrap_or_else(|err| panic!("{variable}: {err}"));
             let mut pins = Pins::open(&image, "theme_engine");
             pins.address("mana_theme_current", targets.mana_theme_current);

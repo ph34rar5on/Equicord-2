@@ -52,6 +52,18 @@ jobs:
             - name: Build
               run: cargo build --release --locked -p equicord-loader
 
+            - name: Collect third-party licenses
+              if: runner.os == 'Linux'
+              run: node scripts/third-party-licenses.mjs
+
+            - name: Upload third-party licenses
+              if: runner.os == 'Linux'
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+              with:
+                  name: third-party-licenses
+                  path: dist/THIRD-PARTY-LICENSES.txt
+                  if-no-files-found: error
+
             - name: Upload library
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:

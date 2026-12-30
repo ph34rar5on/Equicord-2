@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ops::ControlFlow;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use iced_x86::Mnemonic;
 use serde_json::{Value, json};
 
 use super::locate::{functions_referencing, read_u32, x86_code, x86_entry};
+use crate::api::{settings_model, state};
 use crate::plugin_api::extensions;
 use crate::plugin_api::notifications;
 use crate::plugins::natives;
@@ -21,6 +23,8 @@ const WORKSPACE: &str = "discord_desktop_workspace::workspace::Workspace";
 const LINK: &[u8] = b"discord_desktop_workspace::nav::channel_links::<impl discord_desktop_workspace::workspace::Workspace>::open_channel_link::{{closure}}";
 
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
+static SELECT: AtomicUsize = AtomicUsize::new(0);
+static PREVIOUS: AtomicU64 = AtomicU64::new(0);
 static UPDATE: AtomicUsize = AtomicUsize::new(0);
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 static HANDLE: Mutex<[u64; 4]> = Mutex::new([0; 4]);
@@ -36,13 +40,6 @@ pub(crate) struct Vtable {
 // SAFETY: the vtable contains only immutable function pointers and layout data.
 unsafe impl Sync for Vtable {}
 
-static IN_WORKSPACE: Vtable = Vtable {
-    drop: 0,
-    size: size_of::<Target>(),
-    align: align_of::<Target>(),
-    call: [in_workspace as *const c_void; 3],
-};
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Target {
     guild: u64,
@@ -53,6 +50,7 @@ struct Target {
 #[derive(Debug)]
 struct Found {
     show: usize,
+    select: usize,
     open: usize,
     update: usize,
 }
@@ -127,7 +125,8 @@ fn locate(image: &Image) -> Result<Found, String> {
     };
     Ok(Found {
         show: x86_entry(image, show, 5)?,
-        open,
+        select,
+        open: x86_entry(image, open, 8)?,
         update: locate_update(image)?,
     })
 }
@@ -208,23 +207,52 @@ extern "C-unwind" fn show_detour(workspace: *mut c_void, channel: u64, tag: u64,
     }
 }
 
-unsafe extern "C-unwind" fn in_workspace(
-    target: *const Target,
-    workspace: *mut c_void,
-    _vtable: *const c_void,
-    app: *mut c_void,
-) {
-    let [id, counts, low, high] = *HANDLE.lock().unwrap_or_else(|err| err.into_inner());
-    let mut cx = [app as u64, id, counts, low, high];
-    // SAFETY: open() keeps the target alive for the update, and Phoenix leases the workspace to this closure.
-    unsafe {
-        let Target {
-            guild,
-            channel,
-            message,
-        } = *target;
-        let open: extern "C-unwind" fn(*mut c_void, u64, u64, u64, u64, u64, u64, *mut [u64; 5]) =
-            std::mem::transmute(OPEN.load(Ordering::Relaxed));
+type Update = extern "C-unwind" fn(*mut c_void, *const [u64; 4], *const u8, usize, *mut c_void, *const Vtable);
+
+// Phoenix panics when the entity is leased already, so call it from the top of the main thread.
+pub(crate) fn update<F: FnMut(*mut c_void, *mut c_void)>(app: *mut c_void, handle: [u64; 4], name: &str, run: F) {
+    unsafe extern "C-unwind" fn call<F: FnMut(*mut c_void, *mut c_void)>(
+        data: *mut ([u64; 4], F),
+        entity: *mut c_void,
+        _vtable: *const c_void,
+        app: *mut c_void,
+    ) {
+        // SAFETY: update() keeps its closure alive for the call and nothing else holds it.
+        let ([id, counts, low, high], run) = unsafe { &mut *data };
+        let mut cx = [app as u64, *id, *counts, *low, *high];
+        run(entity, cx.as_mut_ptr().cast());
+    }
+    let vtable = Vtable {
+        drop: 0,
+        size: size_of::<([u64; 4], F)>(),
+        align: align_of::<([u64; 4], F)>(),
+        call: [call::<F> as *const c_void; 3],
+    };
+    let mut data = (handle, run);
+    // SAFETY: the type-erased App::update_entity takes the app, the entity, its type name and a boxed closure's data
+    // and vtable. Phoenix handed out this handle, and the closure is only borrowed for the call.
+    let update: Update = unsafe { std::mem::transmute(UPDATE.load(Ordering::Relaxed)) };
+    update(app, &handle, name.as_ptr(), name.len(), (&raw mut data).cast(), &vtable);
+}
+
+pub(crate) fn update_workspace(app: *mut c_void, run: impl FnMut(*mut c_void, *mut c_void)) {
+    let handle = *HANDLE.lock().unwrap_or_else(|err| err.into_inner());
+    if handle[0] == 0 {
+        return crate::log("open_channel: Phoenix has no workspace yet");
+    }
+    update(app, handle, WORKSPACE, run);
+}
+
+fn open(app: *mut c_void, target: Target) {
+    let Target {
+        guild,
+        channel,
+        message,
+    } = target;
+    update_workspace(app, |workspace, cx| {
+        // SAFETY: Phoenix's own open_channel_link, called with the workspace leased to this closure and its context.
+        let open: extern "C-unwind" fn(*mut c_void, u64, u64, u64, u64, u64, u64, *mut c_void) =
+            unsafe { std::mem::transmute(OPEN.load(Ordering::Relaxed)) };
         open(
             workspace,
             (guild != 0) as u64,
@@ -233,30 +261,9 @@ unsafe extern "C-unwind" fn in_workspace(
             (message != 0) as u64,
             message,
             0,
-            &mut cx,
+            cx,
         );
-    }
-}
-
-fn open(app: *mut c_void, target: Target) {
-    let handle = *HANDLE.lock().unwrap_or_else(|err| err.into_inner());
-    if handle[0] == 0 {
-        return crate::log("open_channel: Phoenix has no workspace yet");
-    }
-    // SAFETY: the type-erased App::update_entity takes the app, the entity, its type name and a boxed closure's data
-    // and vtable. Phoenix handed out this handle, and the closure only borrows the target.
-    unsafe {
-        let update: extern "C-unwind" fn(*mut c_void, *const [u64; 4], *const u8, usize, *const Target, *const Vtable) =
-            std::mem::transmute(UPDATE.load(Ordering::Relaxed));
-        update(
-            app,
-            &handle,
-            WORKSPACE.as_ptr(),
-            WORKSPACE.len(),
-            &target,
-            &IN_WORKSPACE,
-        );
-    }
+    });
 }
 
 fn parse(args: &Value) -> Result<Target, String> {
@@ -279,11 +286,98 @@ fn parse(args: &Value) -> Result<Target, String> {
     })
 }
 
+fn selection_target(image: &Image, select: usize) -> Result<usize, String> {
+    crate::utils::arguments::forwards(image, select, 6).map_err(|err| err.describe("select channel"))?;
+    let mut modes = [false; 3];
+    for caller in caller_functions(image, select) {
+        let Some((_, end)) = image.function_bounds(caller) else {
+            continue;
+        };
+        flow::walk::<()>(image, caller, end, |ins, state| {
+            if let Op::Call(CallTarget::Direct(target)) | Op::Jump(CallTarget::Direct(target)) = ins.op
+                && target == select
+                && state.argument(1) == flow::Value::Argument(1)
+                && let flow::Value::Constant(mode @ 0..=2) = state.argument(4)
+                && (mode == 0 || state.argument(5) == flow::Value::Argument(2))
+            {
+                modes[mode as usize] = true;
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    if !modes.into_iter().all(|found| found) {
+        return Err(format!("unknown channel selection arguments {modes:?}"));
+    }
+    Ok(select)
+}
+
+fn opening_message(mode: &str, acked: u64, latest: u64, minutes: u64, now: u64) -> Option<u64> {
+    match mode {
+        "saved" | "unread" => {
+            let timestamp = 1_420_070_400_000 + (acked >> 22);
+            if acked > 0 && acked < latest && (minutes == 0 || now.saturating_sub(timestamp) <= minutes * 60_000) {
+                return Some(acked);
+            }
+        }
+        "bottom" | "savedLatest" => {}
+        _ => return None,
+    }
+    Some(latest)
+}
+
+extern "C-unwind" fn select_detour(context: usize, channel: u64, a: usize, b: usize, tag: u64, message: u64) -> usize {
+    type Select = extern "C-unwind" fn(usize, u64, usize, usize, u64, u64) -> usize;
+    // SAFETY: selection_target checks the selection wrappers and all six arguments.
+    let original: Select = unsafe { std::mem::transmute(SELECT.load(Ordering::Acquire)) };
+    if !extensions::is_snowflake(channel) || PREVIOUS.swap(channel, Ordering::Relaxed) == channel {
+        return original(context, channel, a, b, tag, message);
+    }
+    // SAFETY: select and the folder handlers take the same client as their first argument.
+    unsafe { super::better_folders::select_channel(context as *mut c_void, channel) };
+    if tag == 0
+        && settings_model::get_or("plugins.BetterBackreading.enabled", false)
+        && let Some((acked, latest)) = state::channel_message_bounds(channel)
+    {
+        let mode = settings_model::value("plugins.BetterBackreading.channelOpenScrollMode");
+        let minutes = settings_model::value("plugins.BetterBackreading.maximumLastReadAge")
+            .and_then(|v| match v.as_str().map(str::trim) {
+                Some("") => Some(0.0),
+                Some(text) => text.parse::<f64>().ok(),
+                None => v.as_f64(),
+            })
+            .filter(|m| m.is_finite())
+            .map(|m| m.round().clamp(0.0, 5_256_000.0) as u64)
+            .unwrap_or(10080);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if let Some(target) = opening_message(
+            mode.as_ref().and_then(Value::as_str).unwrap_or("saved"),
+            acked,
+            latest,
+            minutes,
+            now,
+        ) && extensions::is_snowflake(target)
+        {
+            return original(context, channel, a, b, 1, target);
+        }
+    }
+    original(context, channel, a, b, tag, message)
+}
+
 pub fn install(image: &Image) -> String {
     let found = match locate(image) {
         Ok(found) => found,
         Err(err) => return format!("open_channel: {err}"),
     };
+    super::better_folders::prepare_selection(image, found.show);
+    if let Err(err) = selection_target(image, found.select).and_then(|target| {
+        // SAFETY: select_detour forwards the checked navigation arguments.
+        unsafe { Hook::install(target, select_detour as *const () as usize, &SELECT) }.map(|_| ())
+    }) {
+        crate::log(&format!("open_channel: {err}"));
+    }
     UPDATE.store(found.update, Ordering::Relaxed);
     OPEN.store(found.open, Ordering::Relaxed);
     // SAFETY: the target starts Workspace::show_channel and the detour forwards every argument it takes.
@@ -303,7 +397,7 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use serde_json::json;
 
-    use super::Target;
+    use super::{Target, opening_message, selection_target};
 
     #[test]
     fn locates_the_navigation() {
@@ -312,11 +406,38 @@ mod tests {
                 continue;
             };
             let found = super::locate(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+            let folders = crate::patches::better_folders::locate_better_folders(&image).expect(variable);
+            assert!(
+                crate::patches::better_folders::check_client(&image, found.show, folders.collapse_all_guild_folders),
+                "{variable}"
+            );
             let mut pins = crate::utils::pins::Pins::open(&image, "open_channel");
             pins.address("show_channel", found.show);
+            pins.address(
+                "select_channel",
+                selection_target(&image, found.select).expect(variable),
+            );
             pins.address("open_channel_link", found.open);
             pins.address("update_entity", found.update);
         }
+    }
+
+    #[test]
+    fn opening_modes_respect_unread_age_and_leave_default_navigation_alone() {
+        let ack = 1_000_000 << 22;
+        let latest = ack + 1;
+        let now = 1_420_071_400_000 + 60_000;
+        for mode in ["saved", "unread"] {
+            assert_eq!(opening_message(mode, ack, latest, 1, now), Some(ack));
+            assert_eq!(opening_message(mode, ack, latest, 1, now + 1), Some(latest));
+            assert_eq!(opening_message(mode, ack, latest, 0, now + 1), Some(ack));
+            assert_eq!(opening_message(mode, 0, latest, 0, now), Some(latest));
+            assert_eq!(opening_message(mode, latest, ack, 0, now), Some(ack));
+        }
+        for mode in ["savedLatest", "bottom"] {
+            assert_eq!(opening_message(mode, ack, latest, 0, now), Some(latest));
+        }
+        assert_eq!(opening_message("default", ack, latest, 0, now), None);
     }
 
     #[test]

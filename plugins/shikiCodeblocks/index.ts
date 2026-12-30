@@ -1,7 +1,11 @@
 import * as DataStore from "@api/DataStore";
+import { addMessageAccessory, refreshMessageAccessories, removeMessageAccessory } from "@api/MessageAccessories";
 import { definePluginSettings } from "@api/Settings";
+import { MessageStore } from "@api/Stores";
 import { registerStyle, unregisterStyle } from "@api/Styles";
+import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
+import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const SHIKI_REPO = "shikijs/textmate-grammars-themes";
@@ -230,6 +234,7 @@ const settings = definePluginSettings({
         type: OptionType.STRING,
         description: "Comma separated list of languages to leave to Discord's default codeblocks",
         default: "ansi",
+        onChange: () => refreshMessageAccessories(),
     },
     useDevIcon: {
         type: OptionType.SELECT,
@@ -255,9 +260,28 @@ const settings = definePluginSettings({
     },
 });
 
+const languageNames: Record<string, string> = {
+    js: "JavaScript", javascript: "JavaScript", ts: "TypeScript", typescript: "TypeScript",
+    py: "Python", python: "Python", rs: "Rust", rust: "Rust", cs: "C#", csharp: "C#",
+    cpp: "C++", json: "JSON", css: "CSS", html: "HTML", sql: "SQL", sh: "Shell",
+};
+
+function codeBlocks(content: string) {
+    if (!content.includes("```")) return [];
+    const ignored = settings.store.ignoredLanguages.toLowerCase().split(",").map(lang => lang.trim());
+    const blocks: { language: string; code: string; }[] = [];
+    for (const match of content.matchAll(/(?<![\\`])(`{3,})(?!`)(?:([a-z0-9_+#.-]*)[ \t]*\r?\n)?([\s\S]*?)\1(?!`)/gi)) {
+        const language = match[2]?.toLowerCase() || "";
+        if (language && ignored.includes(language)) continue;
+        const code = match[3].replace(/\r?\n$/, "");
+        if (code) blocks.push({ language, code });
+    }
+    return blocks;
+}
+
 definePlugin({
     name: "ShikiCodeblocks",
-    description: "Brings vscode-style codeblocks into Discord, powered by Shiki",
+    description: "Adds language labels and copy buttons for code blocks.",
     tags: ["Appearance", "Chat", "Customisation"],
     authors: [Devs.Vap],
     isVencord: true,
@@ -265,12 +289,34 @@ definePlugin({
 
     start() {
         running = true;
+        addMessageAccessory("ShikiCodeblocks", ({ message }) => {
+            const blocks = codeBlocks(message?.content ?? "");
+            if (!blocks.length) return null;
+            return {
+                type: "row", wrap: true, gap: 6,
+                children: blocks.map(({ language }, index) => {
+                    const name = Object.hasOwn(languageNames, language) ? languageNames[language] : language || "Code";
+                    return {
+                        type: "button", id: `copy-code-${index}`, icon: "icons/Copy.svg", size: "small", variant: "secondary",
+                        label: blocks.length > 1 ? `Copy ${name} (${index + 1})` : `Copy ${name}`, action: `copy:${index}`,
+                    };
+                }),
+            };
+        }, undefined, ({ action, channelId, messageId }) => {
+            if (!channelId || !messageId || !action?.startsWith("copy:")) return;
+            const message = MessageStore.getMessage(channelId, messageId);
+            const block = codeBlocks(message?.content ?? "")[Number(action.slice(5))];
+            if (!block) return;
+            if (copyToClipboard?.(block.code)) showToast?.("Copied code", "success");
+            else showToast?.("Could not copy code", "warning");
+        });
         syncDeviconStyle();
         void loadAndApplyTheme();
     },
 
     stop() {
         running = false;
+        removeMessageAccessory("ShikiCodeblocks");
         loadSeq++;
         unregisterStyle(THEME_STYLE_ID);
         unregisterStyle(DEVICON_STYLE_ID);

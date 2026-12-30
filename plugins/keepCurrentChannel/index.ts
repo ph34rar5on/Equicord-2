@@ -1,5 +1,5 @@
 import * as DataStore from "@api/DataStore";
-import { ChannelStore, SelectedChannelStore } from "@api/Stores";
+import { ChannelStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { openChannel } from "@utils/native";
 import definePlugin from "@utils/types";
@@ -11,14 +11,20 @@ interface PreviousChannel {
 
 let didStart = false;
 let pending: PreviousChannel | undefined;
+let previous: PreviousChannel | undefined;
+let account: string | undefined;
 
 function restore() {
-    if (!pending?.channelId || !ChannelStore.getChannel(pending.channelId)) return;
-    openChannel?.(pending.channelId, pending.guildId);
-    pending = undefined;
+    if (!pending?.channelId) return;
+    const channel = ChannelStore.getChannel(pending.channelId);
+    if (!channel) return;
+    const guildId = channel.guild_id ?? (pending.guildId?.startsWith("@") ? null : pending.guildId);
+    if (openChannel?.(pending.channelId, guildId)) pending = undefined;
 }
 
 function save(data: PreviousChannel) {
+    previous = data;
+    pending = undefined;
     void DataStore.set("KeepCurrentChannel_previousData", data);
 }
 
@@ -33,13 +39,25 @@ definePlugin({
         "equicord:channel-select"({ channelId, guildId }: { channelId: string; guildId: string | null; }) {
             if (didStart) save({ guildId, channelId });
         },
-        READY() {
+        READY({ user }) {
+            if (account && user?.id && user.id !== account) pending = previous;
+            account = user?.id;
             restore();
+        },
+        GUILD_CREATE({ id }) {
+            if (pending?.guildId === id || pending?.guildId === "@favorites") restore();
+        },
+        CHANNEL_CREATE({ id }) {
+            if (pending?.channelId === id) restore();
+        },
+        THREAD_CREATE({ id }) {
+            if (pending?.channelId === id) restore();
         },
     },
 
     async start() {
-        const previous = await DataStore.get<PreviousChannel>("KeepCurrentChannel_previousData");
+        account = UserStore.getCurrentUser()?.id;
+        previous = await DataStore.get<PreviousChannel>("KeepCurrentChannel_previousData");
         if (!previous) {
             const channelId = SelectedChannelStore.getChannelId() ?? null;
             save({ guildId: channelId ? ChannelStore.getChannel(channelId)?.guild_id ?? null : null, channelId });
@@ -53,5 +71,7 @@ definePlugin({
     stop() {
         didStart = false;
         pending = undefined;
+        previous = undefined;
+        account = undefined;
     },
 });

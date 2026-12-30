@@ -22,6 +22,7 @@ const NATIVE_IDS: &[(&str, &str)] = &[
     ("titleBar", "app-title"),
     ("headerBar", "channel-header"),
     ("userArea", "account-row"),
+    ("gifPicker", "gif-picker-tab-panel"),
 ];
 
 type Strings = BTreeMap<String, String>;
@@ -142,6 +143,7 @@ impl std::fmt::Display for ElementId {
 pub(crate) struct PointerTarget {
     pub id: ElementId,
     pub native_id: String,
+    pub native_key: Option<u64>,
     pub suppresses_hitbox: bool,
     pub hover_actor: bool,
     pub surface: &'static str,

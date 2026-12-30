@@ -1,5 +1,8 @@
+import { refreshMemberListDecorators } from "@api/MemberListDecorators";
 import { definePluginSettings } from "@api/Settings";
-import { Devs, EquicordDevs } from "@utils/constants";
+import { ChannelStore, GuildStore, PermissionStore, UserStore, VoiceStateStore } from "@api/Stores";
+import { addUserAreaButton, updateUserAreaButton } from "@api/UserArea";
+import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -55,6 +58,79 @@ const settings = definePluginSettings({
     },
 });
 
+const buttonId = "call-timer";
+let removeButton: (() => void) | undefined;
+let tick: number | undefined;
+let lastLabel = "";
+const rendered = new Map<string, { start: number; text: string; }>();
+
+function duration(start: number, seconds: boolean): string {
+    const elapsed = Math.max(0, Math.floor((Date.now() - start) / 1000));
+    const values = [Math.floor(elapsed / 86400), Math.floor(elapsed / 3600) % 24, Math.floor(elapsed / 60) % 60, elapsed % 60];
+    const first = values[0] ? 0 : values[1] || !seconds ? 1 : 2;
+    const human = settings.store.format === "human";
+    return values.slice(first, seconds ? 4 : 3).map((value, i) =>
+        String(value).padStart(2, "0") + (human ? "dhms"[first + i] : "")
+    ).join(human ? " " : ":");
+}
+
+function visibleSession(userId: string) {
+    const state = VoiceStateStore.getVoiceStateForUser(userId);
+    if (typeof state?.observed_since !== "number") return;
+    if (userId !== UserStore.getCurrentUser()?.id) {
+        const channel = ChannelStore.getChannel(state.channel_id);
+        if (!channel || (channel.type !== 1 && channel.type !== 3 && !PermissionStore.can(PermissionsBits.VIEW_CHANNEL, channel))) return;
+    }
+    const exact = connectedAt(state.connected_at);
+    return { state, start: exact ?? state.observed_since, exact: !!exact };
+}
+
+function clearButton() {
+    removeButton?.();
+    removeButton = undefined;
+    lastLabel = "";
+}
+
+let readySelf: string | undefined;
+let session: { channel: string; start: number; exact: boolean } | null | undefined;
+
+function connectedAt(value?: number) {
+    if (!value || value < 0) return;
+    const time = value < 1e12 ? value * 1000 : value;
+    if (time <= Date.now()) return time;
+}
+
+function updateSession(channel?: string, connected?: number) {
+    const time = connectedAt(connected);
+    if (!channel) session = null;
+    else if (time || session?.channel !== channel) session = { channel, start: time ?? Date.now(), exact: !!time };
+    refreshSelf();
+}
+
+function refreshSelf() {
+    const id = readySelf ?? UserStore.getCurrentUser()?.id;
+    if (session === null) return clearButton();
+    const state = !session && id ? VoiceStateStore.getVoiceStateForUser(id) : undefined;
+    const connected = connectedAt(state?.connected_at);
+    const start = session?.start ?? connected ?? state?.observed_since;
+    if (!start) return clearButton();
+    const label = (session?.exact || connected ? "" : "≥") + duration(start, true);
+    if (label === lastLabel) return;
+    lastLabel = label;
+    const meta = { node: { type: "text" as const, text: label, size: 12 }, label, showLabel: true, tooltip: "In voice " + label };
+    if (removeButton) updateUserAreaButton(buttonId, meta);
+    else removeButton = addUserAreaButton(buttonId, meta);
+}
+
+function refreshTimers() {
+    refreshSelf();
+    for (const [id, previous] of rendered) {
+        if (previous.text === duration(previous.start, settings.store.showSeconds)) continue;
+        rendered.delete(id);
+        refreshMemberListDecorators(id);
+    }
+}
+
 definePlugin({
     name: "CallTimer",
     description: "Add call timers for all users in voice channels and in the connection status.",
@@ -63,4 +139,77 @@ definePlugin({
     isModified: true,
     tags: ["Voice", "Utility"],
     settings,
+
+    start() {
+        refreshSelf();
+        tick = setInterval(refreshTimers, 1000);
+    },
+    stop() {
+        session = readySelf = undefined;
+        clearInterval(tick);
+        tick = undefined;
+        clearButton();
+        rendered.clear();
+    },
+    gateway: {
+        READY({ user }) {
+            readySelf = user?.id;
+            session = undefined;
+            rendered.clear();
+            refreshSelf();
+            refreshMemberListDecorators();
+        },
+        CALL_CREATE({ channel_id, voice_states }) {
+            const self = readySelf ?? UserStore.getCurrentUser()?.id;
+            const state = voice_states?.find((row: { user_id: string }) => row.user_id === self);
+            if (state) updateSession(channel_id, state.connected_at);
+        },
+        CALL_DELETE({ channel_id }) {
+            const self = readySelf ?? UserStore.getCurrentUser()?.id;
+            const channel = session === undefined && self ? VoiceStateStore.getVoiceStateForUser(self)?.channel_id : session?.channel;
+            if (channel === channel_id) updateSession();
+        },
+        VOICE_STATE_UPDATE({ user_id, channel_id, connected_at }) {
+            if (user_id === (readySelf ?? UserStore.getCurrentUser()?.id)) {
+                const state = VoiceStateStore.getVoiceStateForUser(user_id);
+                updateSession(channel_id, connected_at ?? (state?.channel_id === channel_id ? state?.connected_at : undefined));
+            }
+            rendered.delete(user_id);
+            refreshMemberListDecorators(user_id);
+        },
+    },
+    renderMemberListDecorator({ user, guildId }) {
+        if (!settings.store.allCallTimers || !user?.id) return null;
+        if (!settings.store.trackSelf && user.id === UserStore.getCurrentUser()?.id) return null;
+        const voice = visibleSession(user.id);
+        if (!voice) return null;
+        const { state, start, exact } = voice;
+        const text = duration(start, settings.store.showSeconds);
+        rendered.set(user.id, { start, text });
+        const tooltip = (exact ? "In voice for " : "In voice for at least ") + text;
+        if (!settings.store.showWithoutHover) return { icon: "icons/Clock.svg", tooltip };
+        let color: string | undefined;
+        if (settings.store.showRoleColor && guildId && state.guild_id === guildId) {
+            const guild = GuildStore.getGuild(guildId);
+            const ids = state.member?.roles ?? guild?.members?.find((m: any) => (m.user?.id ?? m.user_id) === user.id)?.roles;
+            let position = -1;
+            for (const role of guild?.roles ?? []) {
+                if (role.id === guildId || !ids?.includes(role.id) || role.position <= position) continue;
+                const rgb = role.colors?.primary_color || role.color;
+                if (!Number.isInteger(rgb) || rgb <= 0 || rgb > 0xffffff) continue;
+                position = role.position;
+                color = "#" + rgb.toString(16).padStart(6, "0");
+            }
+        }
+        return { text, tooltip, color };
+    },
+    renderProfileSection: {
+        render({ userId }) {
+            if (!settings.store.showInHoverCard) return null;
+            const voice = visibleSession(userId);
+            if (!voice) return null;
+            const prefix = voice.exact ? "In voice for " : "In voice for at least ";
+            return { type: "text", text: prefix + duration(voice.start, settings.store.showSeconds), color: "muted" };
+        },
+    },
 });

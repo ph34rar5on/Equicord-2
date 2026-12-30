@@ -7,10 +7,7 @@
 //! decorator strip at the top of the member list sidebar whose clicks dispatch
 //! `equicord:extension-click`.
 
-use core::ffi::c_void;
-use std::sync::atomic::AtomicUsize;
-#[cfg(target_arch = "x86_64")]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde_json::json;
 
@@ -19,6 +16,13 @@ use crate::utils::arguments;
 use crate::utils::image::Image;
 
 static MEMBER_LIST_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static VIEW: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn redraw() {
+    let _ = crate::plugin_api::notifications::on_app(|app| {
+        Gpui::notify_view(app, VIEW.load(Ordering::Relaxed));
+    });
+}
 
 const MAX_MEMBER_LIST_ITEMS: usize = 6;
 const ARGUMENTS: usize = 4;
@@ -89,10 +93,6 @@ fn short_label(entry: &crate::plugin_api::extensions::ExtensionEntry, max_chars:
     }
 }
 
-fn on_member_list_left_click(arg: &'static str, _app: *mut c_void) {
-    on_member_list_click(arg);
-}
-
 fn is_member_list_header_entry(
     entry: &crate::plugin_api::extensions::ExtensionEntry,
     guild_str: &str,
@@ -107,24 +107,12 @@ fn is_member_list_header_entry(
     crate::plugin_api::extensions::entry_matches_context(entry, "", ch_str, guild_str, "")
 }
 
-fn member_count_display_text(entry: &crate::plugin_api::extensions::ExtensionEntry) -> Option<String> {
-    if let Some(tip) = entry.meta["tooltip"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| s.contains('·'))
-    {
-        return Some(tip.to_owned());
-    }
-    if let Some(txt) = entry.meta["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(txt.to_owned());
-    }
-    None
-}
-
-extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
+extern "C" fn eq_member_list_post(out: *mut [u64; 4], cx: *const u64) {
     if out.is_null() || !gpui::is_ready() {
         return;
     }
+    // SAFETY: the member list Context stores its EntityId after the App pointer.
+    VIEW.store(unsafe { cx.add(1).read() }, Ordering::Relaxed);
     // SAFETY: `out` holds the initialized 32-byte `AnyElement` written by `MemberList::render`.
     let orig = unsafe { *out };
     if orig[0] == 0 {
@@ -147,7 +135,6 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
     let entries: Vec<_> = crate::plugin_api::extensions::visible_for_slot("member_list")
         .into_iter()
         .filter(|e| is_member_list_header_entry(e, &guild_str, &ch_str))
-        .filter(|e| e.owner != "MemberCount" || member_count_display_text(e).is_some())
         .collect();
     if entries.is_empty() {
         return;
@@ -170,50 +157,6 @@ extern "C" fn eq_member_list_post(out: *mut [u64; 4]) {
         let Ok(arg) = gpui::interned(&format!("member_list\x1f{}\x1f{}", entry.owner, entry.id)) else {
             continue;
         };
-
-        // Render `MemberCount` as compact muted inline text (never a giant gray Mana button).
-        if entry.owner == "MemberCount" {
-            let Some(count_text) = member_count_display_text(entry) else {
-                continue;
-            };
-            let mut s = strip.take().unwrap_or_else(|| {
-                g.style(g.flex(g.div()), |style| {
-                    style.width(1.0);
-                    style.flex_shrink(0.0);
-                    style.put(style.layout.flex_wrap, 1u8);
-                    style.px::<1>(style.layout.padding, 6.0);
-                    style.px::<1>(style.layout.padding + 8, 12.0);
-                    style.px::<1>(style.layout.padding + 16, 4.0);
-                    style.px::<1>(style.layout.padding + 24, 12.0);
-                    style.px::<2>(style.layout.gap, 6.0);
-                    style.put(style.layout.align_items, 4u8);
-                    style.put(style.layout.justify_content, 4u8);
-                })
-            });
-            let mut row = g.style(g.flex(g.div()), |style| {
-                style.px::<1>(style.layout.padding, 2.0);
-                style.px::<1>(style.layout.padding + 8, 6.0);
-                style.px::<1>(style.layout.padding + 16, 2.0);
-                style.px::<1>(style.layout.padding + 24, 6.0);
-                style.px::<2>(style.layout.gap, 6.0);
-                style.put(style.layout.align_items, 4u8);
-                style.px::<4>(style.layout.corner_radii, 4.0);
-            });
-            row = g.hover_background(row, [0.0, 0.0, 1.0, 0.06]);
-            row = g.attach_left_click(row, arg, on_member_list_left_click);
-            let dot = g.style(g.div(), |style| {
-                style.px::<2>(style.layout.size, 7.0);
-                style.flex_shrink(0.0);
-                style.px::<4>(style.layout.corner_radii, 3.5);
-                style.background([0.388, 0.62, 0.45, 1.0]); // Discord online green dot
-            });
-            let label = g.text(&count_text, 11.5, 600.0, [0.65, 0.06, 0.66, 1.0]);
-            row = g.child(g.child(row, dot), label);
-            s = g.child(s, row);
-            strip = Some(s);
-            rendered_any = true;
-            continue;
-        }
 
         if entry.meta.get("node").is_some_and(serde_json::Value::is_object) {
             let (owner, id) = (entry.owner.as_str(), entry.id.as_str());
@@ -304,11 +247,12 @@ core::arch::global_asm!(
     "{eq_member_list_entry}:",
     "    stp x29, x30, [sp, #-32]!",
     "    mov x29, sp",
-    "    str x19, [sp, #16]",
+    "    stp x19, x2, [sp, #16]",
     "    mov x19, x8",
     crate::utils::arm64::load_trampoline!("{tramp}"),
     "    blr x16",
     "    mov x0, x19",
+    "    ldr x1, [sp, #24]",
     "    bl {post}",
     "    ldr x19, [sp, #16]",
     "    ldp x29, x30, [sp], #32",
@@ -326,7 +270,7 @@ extern "C-unwind" fn detour(out: *mut [u64; 4], a: usize, b: usize, c: usize) ->
     // SAFETY: set before the entry is patched.
     let original: Render = unsafe { std::mem::transmute(MEMBER_LIST_TRAMP.load(Ordering::Acquire)) };
     original(out, a, b, c);
-    eq_member_list_post(out);
+    eq_member_list_post(out, c as *const u64);
     out
 }
 

@@ -1,6 +1,5 @@
-import { NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { addContextMenuItem } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
-import { getLegacyUserSetting } from "@api/UserSettings";
 import { Devs } from "@utils/constants";
 import { openModal } from "@utils/modal";
 import definePlugin, { OptionType } from "@utils/types";
@@ -25,20 +24,25 @@ const settings = definePluginSettings({
     },
 });
 
-function openImageModal(folderId: string): void {
-    let url = settings.store.folderIcons[folderId]?.url ?? "";
+function openImageModal(folderId: string, folderColor = 0): void {
+    const current = settings.store.folderIcons[folderId];
+    let url = current?.url ?? "";
     let size = 100;
     const body = (): Equicord.UiNode => ({
         type: "stack",
         gap: 8,
         children: [
             { type: "input", id: "cfi-url", value: url, placeholder: "https://example.com/image.png", action: "url" },
-            ...(url ? [
-                { type: "image" as const, src: url, size: 96 },
+            ...(URL.parse(url)?.protocol === "https:" ? [
+                {
+                    type: "stack" as const, width: 168, height: 168, radius: 56, overflowHidden: true,
+                    align: "center" as const, justify: "center" as const,
+                    background: `#${folderColor.toString(16).padStart(6, "0")}66`,
+                    children: [{ type: "image" as const, src: url, size: 168 * size / 100 }],
+                },
                 { type: "text" as const, text: "Change the size of the folder icon" },
-                { type: "slider" as const, id: "cfi-size", value: size, markers: [25, 50, 100, 150, 200], stickToMarkers: false, action: "size" },
-            ] : []),
-            { type: "text", text: "You might have to hover the folder after setting in order for it to refresh.", color: "muted" },
+                { type: "slider" as const, id: "cfi-size", value: size, markers: [25, 200], stickToMarkers: false, action: "size" },
+            ] : url ? [{ type: "text" as const, text: "Enter an HTTPS image URL.", color: "danger" }] : []),
         ],
     });
     const modal = openModal({
@@ -51,11 +55,13 @@ function openImageModal(folderId: string): void {
         ],
         onAction(action, value) {
             if (action === "url") {
-                url = value ?? "";
+                url = value?.trim() ?? "";
                 modal.update({ body: body() });
             } else if (action === "size") {
-                size = Math.round(Number(value) || 100);
+                size = Math.min(200, Math.max(25, Math.round(Number(value) || 100)));
+                modal.update({ body: body() });
             } else if (action === "save") {
+                if (URL.parse(url)?.protocol !== "https:") return;
                 settings.store.folderIcons = { ...settings.store.folderIcons, [folderId]: { url, size } };
                 modal.close();
             } else if (action === "unset") {
@@ -68,19 +74,7 @@ function openImageModal(folderId: string): void {
     });
 }
 
-const guildContextMenuPatch: NavContextMenuPatchCallback = (children, { guildId }) => {
-    if (!guildId) return;
-    const folders = getLegacyUserSetting<any[]>("guild_folders", []);
-    const folder = Array.isArray(folders)
-        ? folders.find(f => f?.id != null && Array.isArray(f.guild_ids) && f.guild_ids.map(String).includes(guildId))
-        : undefined;
-    if (folder?.id == null) return;
-    children.push({
-        id: "custom-folder-icons",
-        label: "Change Icon",
-        onClick: () => openImageModal(String(folder.id)),
-    });
-};
+let removeItem: (() => void) | undefined;
 
 definePlugin({
     name: "CustomFolderIcons",
@@ -89,7 +83,19 @@ definePlugin({
     authors: [Devs.sadan],
     settings,
 
-    contextMenus: {
-        "guild-context": guildContextMenuPatch,
+    start() {
+        removeItem = addContextMenuItem("folder-context", {
+            id: "custom-folder-icons",
+            label: "Change Icon",
+            render: ({ folderId }) => folderId ? {} : null,
+            onClick({ folderId, folderColor }) {
+                if (folderId) openImageModal(folderId, folderColor);
+            },
+        });
+    },
+
+    stop() {
+        removeItem?.();
+        removeItem = undefined;
     },
 });

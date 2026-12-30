@@ -27,16 +27,28 @@ build: bundle
 build-dev: bundle
     cargo build
 
+[doc('Build the injector and loader with Rushc (experimental)')]
+build-native: bundle
+    node scripts/rushc.mjs
+
+[doc('Build the optimized native targets with Rushc (experimental)')]
+build-native-release: bundle
+    node scripts/rushc.mjs --release
+
+[doc('Build the loader with the Stardust plugin engine (experimental)')]
+build-stardust: bundle
+    node scripts/stardust.mjs build --release
+
 # Start Discord Phoenix once with the loader from the last release build (Linux: pass the Discord binary. macOS: pass nothing, or the .app)
 [unix]
 [positional-arguments]
 launch *args:
     target/release/equicord-inject "$@"
 
-# Start Discord Phoenix once with the loader from the last release build
+# Start Discord Phoenix once with the loader from the last release build. Pass a folder for an install elsewhere
 [windows]
-launch:
-    target\release\equicord-inject.exe
+launch *args:
+    target\release\equicord-inject.exe {{ args }}
 
 # Build, then launch
 [unix]
@@ -46,8 +58,8 @@ build-launch *args: build
 
 # Build, then launch
 [windows]
-build-launch: build
-    target\release\equicord-inject.exe
+build-launch *args: build
+    target\release\equicord-inject.exe {{ args }}
 
 # Same as build-launch, with a debug build
 [unix]
@@ -57,8 +69,8 @@ dev *args: build-dev
 
 # Same as build-launch, with a debug build
 [windows]
-dev: build-dev
-    cargo run -p equicord-inject
+dev *args: build-dev
+    cargo run -p equicord-inject -- {{ args }}
 
 # Install the loader from the last release build into Discord Phoenix (Windows)
 [windows]
@@ -72,8 +84,8 @@ build-inject *args: build
 
 # Remove the installed loader (Windows)
 [windows]
-uninject:
-    cargo run --release -p equicord-inject -- --uninstall
+uninject *args:
+    cargo run --release -p equicord-inject -- --uninstall {{ args }}
 
 # Install into the Phoenix build selected by regular Discord (macOS)
 [macos]

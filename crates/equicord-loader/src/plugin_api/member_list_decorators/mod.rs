@@ -68,6 +68,9 @@ pub enum Icon {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decoration {
+    pub below_name: bool,
+    pub activity_user: Option<u64>,
+    pub color_dm_name: bool,
     pub icon: Option<Icon>,
     pub text: Option<String>,
     pub tooltip: Option<String>,
@@ -96,6 +99,9 @@ impl Decoration {
             Gpui.has_icon(icon).then(|| Icon::Native(icon.to_owned()))
         });
         let decoration = Decoration {
+            below_name: value["belowName"] == true,
+            activity_user: value["activityUserId"].as_str().and_then(|id| id.parse().ok()),
+            color_dm_name: value["colorDmName"] == true && value["color"].is_string(),
             icon,
             text: text("text"),
             tooltip: text("tooltip"),
@@ -319,7 +325,12 @@ pub fn for_row(row: Row) -> Vec<Decoration> {
 }
 
 pub fn clicked(click: &str) {
-    if let Ok(payload) = serde_json::from_str(click) {
-        crate::bridge::dispatch_event("equicord:member-decorator-click", payload);
+    if let Ok(payload) = serde_json::from_str::<Value>(click) {
+        let event = if payload["slot"] == "profile_section" {
+            "equicord:extension-click"
+        } else {
+            "equicord:member-decorator-click"
+        };
+        crate::bridge::dispatch_event(event, payload);
     }
 }

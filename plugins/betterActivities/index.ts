@@ -1,6 +1,19 @@
+import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migratePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
+import { confirmAction } from "@utils/modal";
+import { openExternal, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
+
+interface ActivityButton {
+    userId: string;
+    sessionId?: string;
+    activityId?: string;
+    index: number;
+    url?: string;
+}
+
+let generation = 0;
 
 const settings = definePluginSettings({
     memberList: {
@@ -69,4 +82,35 @@ definePlugin({
     tags: ["Activity"],
     authors: [Devs.D3SOX, Devs.Arjix, Devs.AutumnVN, Devs.thororen],
     settings,
+
+    stop() {
+        generation++;
+    },
+
+    gateway: {
+        async "equicord:activity-button"({ userId, sessionId, activityId, index, url }: ActivityButton) {
+            const token = ++generation;
+            if (!url && /^\d+$/.test(userId) && sessionId && activityId
+                && /^[\w-]+$/.test(sessionId) && /^[\w-]+$/.test(activityId) && Number.isSafeInteger(index) && index >= 0) {
+                const result = await RestAPI.get<{ button_urls?: string[]; }>({
+                    url: `/users/${userId}/sessions/${sessionId}/activities/${activityId}/metadata`,
+                }).catch(() => null);
+                if (token !== generation) return;
+                url = result?.body?.button_urls?.[index];
+            }
+            const link = typeof url === "string" && /^https?:\/\/[^\s\\]+$/i.test(url) && URL.parse(url);
+            if (!link || !link.hostname || link.username || link.password) {
+                showToast?.("Activity link unavailable", "danger");
+                return;
+            }
+            confirmAction({
+                title: "Open external link?",
+                body: link.href,
+                confirmText: "Open",
+                onConfirm() {
+                    if (generation === token) openExternal?.(link.href);
+                },
+            });
+        },
+    },
 });

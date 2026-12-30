@@ -30,7 +30,7 @@ const MOST_PANES: usize = 8;
 const MOST_EDITS: usize = 16;
 
 #[derive(Debug)]
-struct Fields {
+pub(super) struct Fields {
     editor: usize,
     lookup: usize,
     entities: usize,
@@ -40,6 +40,7 @@ struct Fields {
 #[derive(Debug)]
 struct Edits {
     replace: usize,
+    paste_plain: bool,
     marked_tag: usize,
     marked: usize,
     selection: usize,
@@ -52,14 +53,23 @@ struct Draft {
 }
 
 struct Pane {
+    view: [u64; 4],
     channel: u64,
     handle: [u64; 4],
+    selection: [usize; 2],
     seen: Instant,
 }
 
 enum Edit {
     Insert(String),
     Set(String),
+    Replace {
+        channel: u64,
+        draft: String,
+        start: usize,
+        end: usize,
+        text: String,
+    },
 }
 
 struct Job {
@@ -67,7 +77,7 @@ struct Job {
     handle: [u64; 4],
 }
 
-static FIELDS: OnceLock<Fields> = OnceLock::new();
+pub(super) static FIELDS: OnceLock<Fields> = OnceLock::new();
 static EDITS: OnceLock<Edits> = OnceLock::new();
 static DRAFTS: LazyLock<Mutex<HashMap<u64, Draft>>> = LazyLock::new(Mutex::default);
 static PANES: LazyLock<Mutex<HashMap<u64, Pane>>> = LazyLock::new(Mutex::default);
@@ -87,14 +97,6 @@ fn loaded(value: flow::Value, holder: Holder) -> Option<(i64, u8)> {
     }
 }
 
-// A call too far for a `bl` goes through an island, a function that is only `b target`.
-fn through_island(image: &Image, site: usize) -> Vec<usize> {
-    match image.function_bounds(site) {
-        Some((start, end)) if image.arm64 && start == site && end == site + 4 => image.callers(start),
-        _ => vec![site],
-    }
-}
-
 fn locate(image: &Image) -> Result<Fields, String> {
     let mut entries: Vec<usize> = image
         .functions_at_column(b"ops/typing.rs", 14)
@@ -106,10 +108,18 @@ fn locate(image: &Image) -> Result<Fields, String> {
         return Err(format!("typing entry not unique ({} matches)", entries.len()));
     };
     let named = functions_referencing(image, EDITOR_TYPE);
-    let mut found: Vec<Fields> = image
-        .callers(entry)
+    let mut callers = image.callers(entry);
+    if image.arm64 {
+        for site in std::mem::take(&mut callers) {
+            if image.function_bounds(site) == Some((site, site + 4)) {
+                callers.extend(image.callers(site));
+            } else {
+                callers.push(site);
+            }
+        }
+    }
+    let mut found: Vec<Fields> = callers
         .into_iter()
-        .flat_map(|site| through_island(image, site))
         .filter_map(|site| image.function_start(site))
         .filter(|caller| named.contains(caller))
         .filter_map(|caller| {
@@ -142,17 +152,16 @@ fn locate(image: &Image) -> Result<Fields, String> {
                             call = Some((target, editor as usize, entities));
                         }
                     }
-                    (Op::Load { mem, pair, size: 8, .. }, Some((lookup, ..))) => {
+                    (Op::Load { mem, size: 8, pair, .. }, Some((lookup, ..))) => {
                         let Some((offset, 8)) = loaded(state.load(mem, 0, 8), Holder::Returned(Some(lookup))) else {
                             return ControlFlow::Continue(());
                         };
-                        if pair.is_some() {
-                            text = Some(offset);
+                        if text == Some(offset - 8) {
                             return ControlFlow::Break(());
                         }
-                        match text {
-                            Some(pointer) if offset == pointer + 8 => return ControlFlow::Break(()),
-                            _ => text = Some(offset),
+                        text = Some(offset);
+                        if pair.is_some() {
+                            return ControlFlow::Break(());
                         }
                     }
                     _ => {}
@@ -172,6 +181,48 @@ fn locate(image: &Image) -> Result<Fields, String> {
         return Err(format!("the chat pane's typing call is in {} functions", found.len()));
     }
     Ok(found.remove(0))
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+pub(super) fn arm64_fields(image: &Image, caller: usize, render: usize) -> Result<Fields, String> {
+    use crate::utils::flow::{Root, Value};
+
+    crate::utils::arguments::forwards(image, caller, 8).map_err(|err| err.describe("composer render caller"))?;
+    let (_, end) = image.function_bounds(caller).ok_or("composer caller bounds missing")?;
+    flow::walk_with_output(image, caller, end, |insn, state| {
+        if matches!(insn.op, Op::Call(Target::Direct(target)) if target == render)
+            && state.argument(0) == Value::Argument(0)
+            && state.argument(1) == Value::Argument(1)
+            && state.argument(4) == Value::Argument(4)
+            && state.value(ops::Reg(8)) == Value::Output
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .ok_or("composer caller does not forward the pane, channel, context and output")?;
+
+    let fields = locate(image)?;
+    let (_, end) = image.function_bounds(render).ok_or("composer render bounds missing")?;
+    let entities = Value::Offset {
+        from: Holder::Loaded {
+            from: Root::Argument(4),
+            offset: 0,
+        },
+        offset: fields.entities as i64,
+    };
+    flow::walk_with_output(image, render, end, |insn, state| {
+        if matches!(insn.op, Op::Call(Target::Direct(target)) if target == fields.lookup)
+            && state.argument(0) == entities
+            && loaded(state.argument(1), Holder::Argument(0)) == Some((fields.editor as i64, 4))
+            && loaded(state.argument(2), Holder::Argument(0)) == Some((fields.editor as i64 + 4, 4))
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .ok_or("composer render does not look up the typing editor")?;
+    Ok(fields)
 }
 
 fn locate_edits(image: &Image, text: usize) -> Result<Edits, String> {
@@ -251,6 +302,7 @@ fn locate_edits(image: &Image, text: usize) -> Result<Edits, String> {
                 {
                     return ControlFlow::Break(Edits {
                         replace,
+                        paste_plain: false,
                         marked_tag,
                         marked,
                         selection,
@@ -286,48 +338,93 @@ fn locate_edits(image: &Image, text: usize) -> Result<Edits, String> {
             edits.replace - image.base
         ));
     }
-    Ok(edits)
+    let entry = if image.read(image.base, 2) == Some(b"MZ") {
+        80
+    } else {
+        72
+    };
+    let paste_plain = crate::patches::edit_attachments::paste_handler(image, entry).is_ok_and(|paste| {
+        image
+            .callees(paste, crate::utils::image::Callees::CALLS)
+            .contains(&edits.replace)
+    });
+    Ok(Edits { paste_plain, ..edits })
 }
 
 /// # Safety
 ///
 /// `pane` is the ChatPaneView and `cx` its Context the composer builder was called with, on the main thread.
-pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
-    let Some(fields) = FIELDS.get() else { return };
-    if channel == 0 {
-        return;
-    }
+unsafe fn editor(pane: usize, cx: &usize) -> Option<([u64; 4], &[u8], [usize; 2])> {
+    let fields = FIELDS.get()?;
     // SAFETY: the caller's promise. The lookup takes the App's entity map and the two halves of the editor's id,
     // and returns null for a released or leased entity. The text is a String at the located offset, checked before
     // it is read, and the editor is not changed while it is drawn.
-    let (handle, bytes) = unsafe {
-        let app = (cx as *const usize).read();
+    unsafe {
+        let app = *cx;
         let handle = ((pane + fields.editor) as *const [u64; 4]).read_unaligned();
         let state = editor_state(fields, app, handle[0]);
         if state.is_null() {
-            return;
+            return None;
         }
         let [pointer, len] = (state.add(fields.text) as *const [usize; 2]).read_unaligned();
-        if len > TEXT_LIMIT || pointer == 0 && len != 0 {
-            return;
+        if len > TEXT_LIMIT || pointer == 0 {
+            return None;
         }
-        (handle, std::slice::from_raw_parts(pointer as *const u8, len))
+        let selection = EDITS
+            .get()
+            .map(|edits| (state.add(edits.selection) as *const [usize; 2]).read_unaligned())
+            .filter(|[start, end]| start < end && *end <= len)
+            .unwrap_or_default();
+        Some((handle, std::slice::from_raw_parts(pointer as *const u8, len), selection))
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) unsafe fn counts(pane: usize, cx: usize) -> Option<(usize, usize)> {
+    let (_, bytes, selection) = unsafe { editor(pane, &*(cx as *const usize)) }?;
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some((text.encode_utf16().count(), selection_length(text, selection)))
+}
+
+pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
+    if channel == 0 {
+        return;
+    }
+    let Some((handle, bytes, selection)) = (unsafe { editor(pane, &*(cx as *const usize)) }) else {
+        return;
     };
-    let switched = {
+    let previous = {
         let mut panes = PANES.lock().unwrap_or_else(|error| error.into_inner());
         if panes.len() >= MOST_PANES && !panes.contains_key(&handle[0]) {
             panes.clear();
         }
         let seen = Instant::now();
-        panes
-            .insert(handle[0], Pane { channel, handle, seen })
-            .is_none_or(|pane| pane.channel != channel)
+        panes.insert(
+            handle[0],
+            Pane {
+                // SAFETY: the live pane Context begins with App followed by the entity handle.
+                view: unsafe { (cx as *const u64).add(1).cast::<[u64; 4]>().read_unaligned() },
+                channel,
+                handle,
+                selection,
+                seen,
+            },
+        )
     };
+    let switched = previous.as_ref().is_none_or(|pane| pane.channel != channel);
     let mut drafts = DRAFTS.lock().unwrap_or_else(|error| error.into_inner());
     let changed = drafts
         .get(&channel)
         .map_or(!bytes.is_empty(), |draft| draft.text.as_bytes() != bytes);
     if !changed && !switched {
+        if previous.is_some_and(|pane| pane.selection != selection) {
+            let Some(draft) = drafts.get(&channel) else { return };
+            let selected = selection_length(&draft.text, selection);
+            let length = draft.text.encode_utf16().count();
+            drop(drafts);
+            let data = json!({ "channelId": channel.to_string(), "selected": selected, "length": length });
+            gateway::emit("equicord:draft-selection", &data.to_string());
+        }
         return;
     }
     if changed && !drafts.contains_key(&channel) && drafts.len() >= MOST_CHANNELS {
@@ -337,7 +434,8 @@ pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
         }
     }
     let text = String::from_utf8_lossy(bytes).into_owned();
-    let data = json!({ "channelId": channel.to_string(), "draft": text }).to_string();
+    let selected = selection_length(&text, selection);
+    let data = json!({ "channelId": channel.to_string(), "draft": text, "selected": selected }).to_string();
     if changed {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -346,6 +444,10 @@ pub(crate) unsafe fn remember(pane: usize, channel: u64, cx: usize) {
     }
     drop(drafts);
     gateway::emit("equicord:draft-change", &data);
+}
+
+fn selection_length(text: &str, [start, end]: [usize; 2]) -> usize {
+    text.get(start..end).map_or(0, |part| part.encode_utf16().count())
 }
 
 /// # Safety
@@ -360,7 +462,18 @@ unsafe fn editor_state(fields: &Fields, app: usize, id: u64) -> *mut u8 {
     }
 }
 
+pub(crate) fn clear_account() {
+    PANES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    DRAFTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 fn drafts() -> HashMap<u64, Draft> {
+    let Some(user) = state::query("me", "", "")["id"]
+        .as_str()
+        .and_then(|id| id.parse::<u64>().ok())
+    else {
+        return HashMap::new();
+    };
     let folder = |variable| {
         std::env::var_os(variable)
             .filter(|path| !path.is_empty())
@@ -381,14 +494,9 @@ fn drafts() -> HashMap<u64, Draft> {
             crate::phoenix_home(),
         ]
     };
-    let saved = state::query("me", "", "")["id"]
-        .as_str()
-        .and_then(|id| id.parse::<u64>().ok())
-        .and_then(|user| {
-            roots.into_iter().flatten().find_map(|root| {
-                std::fs::read_to_string(root.join("accounts").join(user.to_string()).join("drafts.json")).ok()
-            })
-        });
+    let saved = roots.into_iter().flatten().find_map(|root| {
+        std::fs::read_to_string(root.join("accounts").join(user.to_string()).join("drafts.json")).ok()
+    });
     let live = DRAFTS.lock().unwrap_or_else(|error| error.into_inner());
     merge_drafts(saved.as_deref().unwrap_or_default(), &live)
 }
@@ -429,6 +537,26 @@ unsafe extern "C-unwind" fn in_editor(job: *const Job, state: *mut u8, _vtable: 
         let mut cx = [app as u64, id, counts, low, high];
         let (text, start, end) = match edit {
             Edit::Set(text) => (text, 0, usize::MAX),
+            Edit::Replace {
+                channel,
+                draft,
+                start,
+                end,
+                text,
+            } => {
+                let Some(fields) = FIELDS.get() else { return };
+                if extensions::live_context().channel_id != *channel {
+                    return;
+                }
+                let [ptr, len] = (state.add(fields.text) as *const [usize; 2]).read_unaligned();
+                if ptr == 0
+                    || len != draft.len()
+                    || std::slice::from_raw_parts(ptr as *const u8, len) != draft.as_bytes()
+                {
+                    return;
+                }
+                (text, *start, *end)
+            }
             Edit::Insert(text) => {
                 let range = match state.add(edits.marked_tag).read() {
                     0 => edits.selection,
@@ -438,18 +566,137 @@ unsafe extern "C-unwind" fn in_editor(job: *const Job, state: *mut u8, _vtable: 
                 (text, start, end)
             }
         };
-        let replace: extern "C-unwind" fn(*mut u8, usize, usize, *const u8, usize, u8, u8, *mut [u64; 5]) =
-            std::mem::transmute(edits.replace);
+        let replace: Replace = std::mem::transmute(edits.replace);
         // The two flags Paste as Plain Text passes: no newline handling, and keep the protected ranges.
         replace(state, start, end, text.as_ptr(), text.len(), 0, 1, &mut cx);
     }
 }
 
-fn edit(args: &Value, edit: fn(String) -> Edit) -> Result<Value, String> {
+type Replace = extern "C-unwind" fn(*mut u8, usize, usize, *const u8, usize, u8, u8, *mut [u64; 5]);
+
+fn is_link(text: &str) -> bool {
+    text.len() <= TEXT_LIMIT
+        && !text.chars().any(char::is_whitespace)
+        && text.parse::<ureq::http::Uri>().is_ok_and(|url| {
+            matches!(url.scheme_str(), Some("http" | "https")) && url.host().is_some_and(|host| !host.is_empty())
+        })
+}
+
+pub(crate) unsafe fn paste_link(state: *mut u8, item: *const [usize; 3], cx: *const [u64; 5], editing: bool) -> bool {
+    let Some(edits) = EDITS.get().filter(|edits| edits.paste_plain) else {
+        return false;
+    };
+    // SAFETY: the paste handler borrows the editor, clipboard item and context used by the located replace call.
+    unsafe {
+        if (*item)[2] != 1 || state.add(edits.marked_tag).read() != 0 {
+            return false;
+        }
+        if !editing && !PANES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(*cx)[1]) {
+            return false;
+        }
+        let [start, end] = state.add(edits.selection).cast::<[usize; 2]>().read_unaligned();
+        if start >= end {
+            return false;
+        }
+        let Some(text) = crate::components::gpui::Gpui::clipboard_item_text(&*item).filter(|text| is_link(text)) else {
+            return false;
+        };
+        let replace: Replace = std::mem::transmute(edits.replace);
+        replace(state, start, end, text.as_ptr(), text.len(), 0, 1, cx.cast_mut());
+    }
+    true
+}
+
+pub(crate) fn attach_image(channel: u64, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if !cfg!(all(windows, target_arch = "x86_64")) || channel == 0 || channel != extensions::live_context().channel_id {
+        return Err("Open the original chat or save the image instead.".into());
+    }
+    let extension = match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Png) => "png",
+        Ok(image::ImageFormat::Gif) => "gif",
+        _ => return Err("Expected a PNG or GIF.".into()),
+    };
+    let dir = crate::home().join("cache").join("composer-images");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Phoenix reads staged files asynchronously. Expire only our generated images.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(id) = name
+                .strip_prefix("image-")
+                .and_then(|s| s.strip_suffix(".png").or_else(|| s.strip_suffix(".gif")))
+            else {
+                continue;
+            };
+            if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+                && let Ok(modified) = meta.modified()
+                && modified.elapsed().is_ok_and(|age| age.as_secs() > 7 * 86400)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let nonce = getrandom::u64().map_err(|e| e.to_string())?;
+    let path = dir.join(format!("image-{nonce:016x}.{extension}"));
+    let filename = path.to_str().ok_or("Invalid cache path")?.to_owned();
+    let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+    let result = (|| {
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        drop(file);
+        let (done, wait) = std::sync::mpsc::channel();
+        if !notifications::run_on_app(move |app| {
+            update_pane(app, channel, |pane, cx| {
+                // SAFETY: update leases the current pane and its Context for the call.
+                let added = unsafe { crate::patches::auto_zipper::add_generated(pane, cx, &filename) };
+                let _ = done.send(added);
+            });
+        }) {
+            return Err("The chat window is not ready.".to_owned());
+        }
+        if wait.recv() != Ok(true) {
+            return Err("Composer no longer available. Save the image instead.".to_owned());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+// Runs `run` on the open chat's ChatPaneView and its Context. Call it at the top of the app thread, as from run_on_app.
+pub(crate) fn update_pane(app: *mut c_void, channel: u64, run: impl FnMut(*mut c_void, *mut c_void)) {
+    let Some(fields) = FIELDS.get() else { return };
+    let view = PANES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|pane| pane.channel == channel)
+        .max_by_key(|pane| pane.seen)
+        .map(|pane| pane.view);
+    let Some(view) = view else { return };
+    if channel != extensions::live_context().channel_id || open_channel::update_entity().is_none() {
+        return;
+    }
+    // SAFETY: the same entity map lookup as for the editor, on the app thread.
+    if unsafe { editor_state(fields, app as usize, view[0]) }.is_null() {
+        return;
+    }
+    open_channel::update(app, view, "discord_desktop_chat::chat::pane::ChatPaneView", run);
+}
+
+fn edit(args: &Value, edit: impl FnOnce(String) -> Edit) -> Result<Value, String> {
     let text = args[0]
         .as_str()
         .filter(|text| text.len() <= TEXT_LIMIT)
         .ok_or("the text is not a string of at most 32 KiB")?;
+    let edit = edit(text.to_owned());
     let channel = extensions::live_context().channel_id;
     let handle = {
         let panes = PANES.lock().unwrap_or_else(|error| error.into_inner());
@@ -457,7 +704,10 @@ fn edit(args: &Value, edit: fn(String) -> Edit) -> Result<Value, String> {
             .values()
             .filter(|pane| pane.channel == channel)
             .max_by_key(|pane| pane.seen)
-            .or_else(|| panes.values().max_by_key(|pane| pane.seen))
+            .or_else(|| match edit {
+                Edit::Replace { .. } => None,
+                _ => panes.values().max_by_key(|pane| pane.seen),
+            })
             .map(|pane| pane.handle)
             .ok_or("no chat input was drawn yet")?
     };
@@ -465,10 +715,7 @@ fn edit(args: &Value, edit: fn(String) -> Edit) -> Result<Value, String> {
         WAITING.fetch_sub(1, Ordering::AcqRel);
         return Err("too many chat input edits are waiting".to_owned());
     }
-    let mut job = Job {
-        edit: edit(text.to_owned()),
-        handle,
-    };
+    let mut job = Job { edit, handle };
     let queued = notifications::run_on_app(move |app| {
         WAITING.fetch_sub(1, Ordering::AcqRel);
         let (Some(fields), Some(update)) = (FIELDS.get(), open_channel::update_entity()) else {
@@ -518,15 +765,50 @@ pub fn install(image: &Image) -> String {
             })
             .collect())
     });
-    let fields = match locate(image) {
-        Ok(fields) => FIELDS.get_or_init(|| fields),
-        Err(error) => return format!("composer: drafts only from drafts.json, {error}"),
+    // On arm64 the chat bar sets these once it has checked that its hook gets the pane.
+    let fields = if image.arm64 {
+        match FIELDS.get() {
+            Some(fields) => fields,
+            None => return "composer: saved drafts only, chat input unavailable".to_owned(),
+        }
+    } else {
+        match locate(image) {
+            Ok(fields) => FIELDS.get_or_init(|| fields),
+            Err(error) => return format!("composer: drafts only from drafts.json, {error}"),
+        }
     };
     let edits = match (locate_edits(image, fields.text), open_channel::update_entity()) {
         (Ok(edits), Some(_)) => {
             let edits = EDITS.get_or_init(|| edits);
             natives::register("insertText", |args| edit(args, Edit::Insert));
             natives::register("setDraft", |args| edit(args, Edit::Set));
+            natives::register("replaceLastInDraft", |args| {
+                let channel = args[1]
+                    .as_str()
+                    .and_then(|id| id.parse::<u64>().ok())
+                    .ok_or("missing channel")?;
+                if channel == 0 || channel != extensions::live_context().channel_id {
+                    return Ok(Value::Null);
+                }
+                let draft = args[2]
+                    .as_str()
+                    .filter(|s| s.len() <= TEXT_LIMIT)
+                    .ok_or("invalid draft")?;
+                let needle = args[3]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("missing text to replace")?;
+                let Some(start) = draft.rfind(needle) else {
+                    return Ok(Value::Null);
+                };
+                edit(args, |text| Edit::Replace {
+                    channel,
+                    draft: draft.to_owned(),
+                    start,
+                    end: start + needle.len(),
+                    text,
+                })
+            });
             format!("edits through {:#x}", edits.replace - image.base)
         }
         (Ok(_), None) => "no edits, update_entity was not found".to_owned(),
@@ -541,6 +823,30 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use crate::utils::pins::{Offset, Pins};
+
+    #[test]
+    fn live_drafts_survive_reconnects_but_not_account_changes() {
+        use crate::api::state;
+
+        let _guard = crate::api::settings_model::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state::reset();
+        state::ingest("READY", r#"{"user":{"id":"100"}}"#);
+        super::DRAFTS.lock().unwrap().insert(
+            1,
+            super::Draft {
+                text: "private".into(),
+                timestamp: 1,
+            },
+        );
+        state::ingest("READY", r#"{"user":{"id":"100"}}"#);
+        assert_eq!(super::DRAFTS.lock().unwrap()[&1].text, "private");
+        state::ingest("READY", r#"{"user":{"id":"200"}}"#);
+        let empty = super::DRAFTS.lock().unwrap().is_empty();
+        state::reset();
+        assert!(empty);
+    }
 
     #[test]
     fn a_cleared_input_overrides_its_saved_draft_and_keeps_unopened_channels() {
@@ -564,6 +870,32 @@ mod tests {
     }
 
     #[test]
+    fn plain_paste_accepts_only_standalone_web_links() {
+        for text in ["https://example.org/a(b)?x=1#part", "http://localhost:8080/path"] {
+            assert!(super::is_link(text), "{text}");
+        }
+        for text in [
+            "https://",
+            "look https://example.org",
+            "https://a.org\nhttps://b.org",
+            "[link](https://example.org)",
+            "file:///local",
+        ] {
+            assert!(!super::is_link(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn selection_uses_javascript_string_lengths() {
+        let text = "a🦀é";
+        assert_eq!(super::selection_length(text, [1, 5]), 2);
+        assert_eq!(super::selection_length(text, [1, 7]), 3);
+        assert_eq!(super::selection_length(text, [2, 5]), 0);
+        assert_eq!(super::selection_length(text, [5, 5]), 0);
+        assert_eq!(super::selection_length(text, [0, 8]), 0);
+    }
+
+    #[test]
     fn locates_the_chat_input() {
         for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
             let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
@@ -575,7 +907,11 @@ mod tests {
             pins.address("entity_lookup", fields.lookup);
             pins.pin("app_entities_offset", Offset(fields.entities));
             pins.pin("editor_text_offset", Offset(fields.text));
+            if image.arm64 {
+                continue;
+            }
             let edits = super::locate_edits(&image, fields.text).unwrap_or_else(|error| panic!("{variable}: {error}"));
+            assert!(edits.paste_plain, "{variable}: paste does not call replace");
             pins.address("editor_replace", edits.replace);
             pins.pin("editor_marked_tag_offset", Offset(edits.marked_tag));
             pins.pin("editor_marked_offset", Offset(edits.marked));

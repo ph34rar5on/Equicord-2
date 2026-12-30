@@ -189,7 +189,7 @@ enum InputKind {
     Area,
     Password { masked: bool },
 }
-// TextArea::new and its Div child. The TextArea takes the same FieldState as TextInput.
+// TextArea::new and its into_any. The TextArea takes the same FieldState as TextInput.
 static AREAS: OnceLock<[usize; 2]> = OnceLock::new();
 static PLACEHOLDER: OnceLock<usize> = OnceLock::new();
 // The strong FieldState handle is never dropped, so the entity keeps its text and focus.
@@ -1197,11 +1197,17 @@ pub fn set_view_modal_meta(name: impl Into<Cow<'static, str>>, size: Option<u8>)
 }
 
 pub fn close_view_modal() -> bool {
+    close_view_modal_if(|| true)
+}
+
+pub(crate) fn close_view_modal_if(current: impl FnOnce() -> bool + Send + 'static) -> bool {
     if VIEWS.get().is_none() || WORKSPACE.load(Ordering::Relaxed) == 0 {
         return false;
     }
     crate::plugin_api::notifications::run_on_app(move |app| {
-        update_workspace(app, std::ptr::null_mut(), &CLOSE_VIEW_CALLBACK);
+        if current() {
+            update_workspace(app, std::ptr::null_mut(), &CLOSE_VIEW_CALLBACK);
+        }
     })
 }
 
@@ -2240,6 +2246,10 @@ fn text_input_size(image: &Image, input_child: usize) -> Result<usize, String> {
     let into_any = *direct_calls(image, input_child, 0x40, false)?
         .first()
         .ok_or("TextInput into AnyElement missing")?;
+    element_size(image, into_any)
+}
+
+fn element_size(image: &Image, into_any: usize) -> Result<usize, String> {
     let size =
         flow::argument_registers(arguments::abi(image).map_err(|refusal| refusal.describe("TextInput size"))?)[2];
     ops::code(image, into_any, into_any + 0x30)
@@ -2266,17 +2276,16 @@ fn prepare_text_area(image: &Image, inputs: &Inputs) -> Result<[usize; 2], Strin
         .flat_map(|name| image.lea_refs(name))
         .filter_map(|site| image.function_start(site))
         .collect();
-    let area_child = direct_calls(image, site, end - site, false)?
+    // The form's own child call wants a 0x90 byte container with its children at 0, not a Div.
+    let area_into_any = direct_calls(image, site, end - site, false)?
         .into_iter()
-        .find(|&call| {
-            direct_calls(image, call, 0x40, true)
-                .is_ok_and(|calls| calls.first().is_some_and(|first| into_any.contains(first)))
-        })
-        .ok_or("TextArea Div child missing")?;
-    if text_input_size(image, area_child)? > size_of::<InputBuffer>() {
+        .filter_map(|call| direct_calls(image, call, 0x40, true).ok()?.first().copied())
+        .find(|first| into_any.contains(first))
+        .ok_or("TextArea into AnyElement missing")?;
+    if element_size(image, area_into_any)? > size_of::<InputBuffer>() {
         return Err("TextArea layout changed".to_owned());
     }
-    Ok([area_new, area_child])
+    Ok([area_new, area_into_any])
 }
 
 // Phoenix passes this string to the setter as a field's placeholder.
@@ -3664,7 +3673,7 @@ fn prepare_text_inputs(image: &Image, lookup: EntityLookup) -> Result<(), String
         .map_err(|_| "text inputs already prepared".to_owned())
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
 pub(super) fn prepare_picker_inputs(image: &Image) -> Result<(), String> {
     if INPUTS.get().is_some() {
         return Ok(());
@@ -3858,6 +3867,16 @@ impl Gpui {
     // Phoenix's own avatar for a user it has cached, at a Mana size index (1 = 20px).
     // Only inside our modal's render, which provides the app.
     pub fn native_avatar(&self, user: u64, name: &str, size: u8) -> Option<Div> {
+        if let Some(url) = crate::plugin_api::user_avatars::source(user, None)
+            && let Some((asset, _)) = crate::plugin_api::notifications::loaded_image(&url)
+        {
+            let px = [16.0, 20.0, 24.0, 32.0, 40.0][usize::from(size.min(4))];
+            return Some(self.rounded_image_with_radius(asset, px, px * 0.5));
+        }
+        self.original_avatar(user, name, size)
+    }
+
+    pub(crate) fn original_avatar(&self, user: u64, name: &str, size: u8) -> Option<Div> {
         let built = self.build_native_avatar(user, name, size);
         let outcome = built.as_ref().map_or_else(|&outcome| outcome, |_| AvatarOutcome::Built);
         let bit = 1u8 << outcome as u8;
@@ -3865,6 +3884,25 @@ impl Gpui {
             crate::log(&format!("settings: native avatar for {user} {}", outcome.describe()));
         }
         built.ok()
+    }
+
+    pub fn current_user(app: *mut c_void) -> Option<u64> {
+        let id = WORKSPACE.load(Ordering::Relaxed);
+        if app.is_null() || id == 0 {
+            return None;
+        }
+        let (avatars, &scope) = (AVATARS.get()?, SCOPE.get()?);
+        // SAFETY: the account lookup build_native_avatar makes, a session entry holds its client at 0x20.
+        unsafe {
+            let mut key = [0u64; 2];
+            eq_call_pair(&[app as u64, id], scope, &mut key);
+            let session: extern "C" fn(u64, u64, usize) -> usize = transmute(avatars.session);
+            let entry = session(key[0], key[1], app as usize);
+            if entry == 0 {
+                return None;
+            }
+            crate::api::users::current(((entry + 0x20) as *const usize).read())
+        }
     }
 
     fn build_native_avatar(&self, user: u64, name: &str, size: u8) -> Result<Div, AvatarOutcome> {
@@ -4045,7 +4083,7 @@ impl Gpui {
             InputKind::Password { masked } => Some((PASSWORD_INPUT.get()?, masked)),
             InputKind::Text | InputKind::Area => None,
         };
-        let [element_new, element_child] = match kind {
+        let [element_new, element_add] = match kind {
             InputKind::Area => *AREAS.get()?,
             InputKind::Text | InputKind::Password { .. } => [inputs.input_new, inputs.input_child],
         };
@@ -4132,8 +4170,15 @@ impl Gpui {
             {
                 let new: extern "C" fn(*mut u8, *const [u8; 0x20]) = transmute(element_new);
                 new(input.0.as_mut_ptr(), &fields[id].handle);
-                let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(element_child);
-                child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), input.0.as_mut_ptr());
+                if let InputKind::Area = kind {
+                    let mut element = [0u64; 4];
+                    let into_any: extern "C" fn(*mut u64, *mut u8) = transmute(element_add);
+                    into_any(element.as_mut_ptr(), input.0.as_mut_ptr());
+                    out = self.push_any(parent, element);
+                } else {
+                    let child: extern "C" fn(*mut u8, *mut u8, *mut u8) = transmute(element_add);
+                    child(out.0.as_mut_ptr(), parent.0.as_mut_ptr(), input.0.as_mut_ptr());
+                }
             }
             #[cfg(target_arch = "aarch64")]
             {
@@ -4142,20 +4187,30 @@ impl Gpui {
                     input.0.as_mut_ptr(),
                     [&fields[id].handle as *const [u8; 0x20] as usize, 0, 0, 0, 0, 0, 0, 0],
                 );
-                arm64::call_sret(
-                    element_child,
-                    out.0.as_mut_ptr(),
-                    [
-                        parent.0.as_mut_ptr() as usize,
-                        input.0.as_mut_ptr() as usize,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ],
-                );
+                if let InputKind::Area = kind {
+                    let mut element = [0u64; 4];
+                    arm64::call_sret(
+                        element_add,
+                        element.as_mut_ptr().cast(),
+                        [input.0.as_mut_ptr() as usize, 0, 0, 0, 0, 0, 0, 0],
+                    );
+                    out = self.push_any(parent, element);
+                } else {
+                    arm64::call_sret(
+                        element_add,
+                        out.0.as_mut_ptr(),
+                        [
+                            parent.0.as_mut_ptr() as usize,
+                            input.0.as_mut_ptr() as usize,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                    );
+                }
             }
         }
         drop(fields);
@@ -4168,7 +4223,21 @@ impl Gpui {
     pub fn user_mention(&self, id: &'static str, name: &str, user: u64) -> Option<Div> {
         PROFILE.get()?;
         let (action, callback) = profile_action(user);
-        Some(self.any_button(self.div(), id, &format!("@{name}"), 1, action, callback))
+        let enabled = crate::api::settings_model::get("plugins.MentionAvatars.enabled");
+        let mut parent = self.div();
+        if enabled && let Some(avatar) = self.native_avatar(user, name, 0) {
+            parent = self.style(self.flex(parent), |style| {
+                style.put(style.layout.align_items, 4u8);
+                style.px::<2>(style.layout.gap, 3.0);
+            });
+            parent = self.child(parent, avatar);
+        }
+        let prefix = if enabled && !crate::api::settings_model::get_or("plugins.MentionAvatars.showAtSymbol", true) {
+            ""
+        } else {
+            "@"
+        };
+        Some(self.any_button(parent, id, &format!("{prefix}{name}"), 1, action, callback))
     }
 
     // Shows the user's name as a tooltip and opens their profile on click.
@@ -5086,12 +5155,12 @@ mod tests {
             let m = modals(&image, super::super::locate::section_renderer(&image).unwrap()).unwrap();
             let inputs =
                 prepare_inputs(&image, m.entity.unwrap().lookup).unwrap_or_else(|refusal| refused("inputs", refusal));
-            let [area_new, area_child] =
+            let [area_new, area_into_any] =
                 prepare_text_area(&image, &inputs).unwrap_or_else(|refusal| refused("text area", refusal));
             let mut pins = Pins::open(&image, "modal.text_area");
             pins.address("new", area_new);
-            pins.address("child", area_child);
-            pins.pin("size", Size(text_input_size(&image, area_child).unwrap()));
+            pins.address("into_any", area_into_any);
+            pins.pin("size", Size(element_size(&image, area_into_any).unwrap()));
         }
     }
 

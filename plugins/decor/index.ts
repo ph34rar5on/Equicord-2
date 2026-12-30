@@ -1,10 +1,13 @@
+import { openContextMenu } from "@api/ContextMenu";
 import * as DataStore from "@api/DataStore";
+import { pickFiles } from "@api/Files";
 import { definePluginSettings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
 import { log } from "@utils/Logger";
-import { confirmAction, openModal } from "@utils/modal";
+import { avatarUrlFor } from "@utils/mentionAccessory";
+import { openModal } from "@utils/modal";
 import { openExternal, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -12,6 +15,7 @@ const DEFAULT_BASE_URL = "https://decor.fieryflames.dev";
 const DEFAULT_CDN_URL = "https://ugc.decor.fieryflames.dev";
 const DEFAULT_CLIENT_ID = "1096966363416899624";
 const INVITE_KEY = "dXp2SdxDcP";
+const GUIDELINES = "https://github.com/decor-discord/.github/blob/main/GUIDELINES.md";
 const AUTH_KEY = "decor-auth";
 const DECORATION_FETCH_COOLDOWN = 1000 * 60 * 60 * 4; // 4 hours
 
@@ -32,14 +36,14 @@ interface DecorPreset {
     authorIds?: string[];
 }
 
-let userDecorations: Record<string, string> = {};
-const fetchedAt = new Map<string, number>();
+const nextFetch = new Map<string, number>();
 const fetchQueue = new Set<string>();
 let fetchTimer: number | undefined;
 let cdnUrl = DEFAULT_CDN_URL;
 let clientId = DEFAULT_CLIENT_ID;
 let presets: DecorPreset[] = [];
 let ownDecorations: Decoration[] = [];
+let ownRevision = 0;
 let selectedDecoration: Decoration | null = null;
 let authTokens: Record<string, string> = {};
 let active = false;
@@ -109,18 +113,21 @@ async function loadConfig(): Promise<void> {
 
 async function fetchDecorUsers(ids: string[]): Promise<void> {
     if (!ids.length) return;
+    const revision = ownRevision;
     try {
         const res = await fetch(`${baseUrl()}/api/users?ids=${encodeURIComponent(JSON.stringify(ids))}`);
         if (!res.ok || !active) return;
         const map = await res.json<Record<string, string | null>>();
         if (map && typeof map === "object") {
             const now = Date.now();
+            const images: Record<string, string | null> = {};
             for (const uid of ids) {
-                fetchedAt.set(uid, now);
+                if (uid === UserStore.getCurrentUser()?.id && revision !== ownRevision) continue;
+                nextFetch.set(uid, now + DECORATION_FETCH_COOLDOWN);
                 const asset = map[uid];
-                if (typeof asset === "string" && asset) userDecorations[uid] = asset;
-                else delete userDecorations[uid];
+                images[uid] = typeof asset === "string" && asset ? decorateUrl(asset) : null;
             }
+            equicord.native.setMemberDecorations?.(images);
         }
     } catch (e) {
         log.error("Failed to fetch Decor users", e);
@@ -128,7 +135,9 @@ async function fetchDecorUsers(ids: string[]): Promise<void> {
 }
 
 async function fetchOwnDecorations(): Promise<void> {
-    if (!getToken() || !active) return;
+    const meId = UserStore.getCurrentUser()?.id;
+    if (!meId || !getToken() || !active) return;
+    const revision = ownRevision;
     try {
         const [listRes, curRes] = await Promise.all([
             fetchAuthApi("/users/@me/decorations"),
@@ -137,6 +146,7 @@ async function fetchOwnDecorations(): Promise<void> {
         if (!active) return;
         const list = await listRes.json<Decoration[]>();
         const current = await curRes.json<Decoration | null>();
+        if (!active || revision !== ownRevision || meId !== UserStore.getCurrentUser()?.id || !getToken()) return;
         ownDecorations = Array.isArray(list) ? list : [];
         selectedDecoration = current && typeof current === "object" && current.hash ? current : null;
     } catch (e) {
@@ -146,15 +156,16 @@ async function fetchOwnDecorations(): Promise<void> {
 
 function queueUserFetch(userId: string, force = false): void {
     if (!userId || !active) return;
-    const last = fetchedAt.get(userId);
-    if (!force && last && Date.now() - last < DECORATION_FETCH_COOLDOWN) return;
+    const now = Date.now();
+    if (!force && (nextFetch.get(userId) ?? 0) > now) return;
+    nextFetch.set(userId, now + 60_000);
     fetchQueue.add(userId);
     if (fetchTimer === undefined) {
         fetchTimer = setTimeout(() => {
             fetchTimer = undefined;
             const batch = [...fetchQueue];
             fetchQueue.clear();
-            if (batch.length) void fetchDecorUsers(batch);
+            for (let i = 0; i < batch.length; i += 50) void fetchDecorUsers(batch.slice(i, i + 50));
         }, 300);
     }
 }
@@ -170,28 +181,46 @@ async function loadPresets(): Promise<void> {
     }
 }
 
+interface DecorationFile {
+    name: string;
+    bytes: Uint8Array;
+}
+
+function putDecoration(value: string, file?: DecorationFile) {
+    const boundary = `----EquicordDecor${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+    const field = `--${boundary}\r\nContent-Disposition: form-data; name="${file ? "alt" : "hash"}"\r\n\r\n${value}\r\n--${boundary}--\r\n`;
+    let body: string | Uint8Array = field;
+    if (file) {
+        const encoder = new TextEncoder();
+        const filename = file.name.replace(/["\\\r\n]/g, "_");
+        const type = /\.apng$/i.test(filename) ? "image/apng" : "image/png";
+        const header = encoder.encode(`--${boundary}\r\nContent-Disposition: form-data; name="image"; filename="${filename}"\r\nContent-Type: ${type}\r\n\r\n`);
+        const trailer = encoder.encode(`\r\n${field}`);
+        body = new Uint8Array(header.length + file.bytes.length + trailer.length);
+        body.set(header);
+        body.set(file.bytes, header.length);
+        body.set(trailer, header.length + file.bytes.length);
+    }
+    return fetchAuthApi("/users/@me/decoration", {
+        method: "PUT",
+        headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+        body,
+    });
+}
+
 async function selectDecoration(decoration: Decoration | null): Promise<void> {
     if (selectedDecoration === decoration) return;
-    selectedDecoration = decoration;
-    const boundary = `----EquicordDecor${Date.now().toString(36)}`;
-    const body =
-        `--${boundary}\r\n` +
-        `Content-Disposition: form-data; name="hash"\r\n\r\n` +
-        `${decoration?.hash ?? "null"}\r\n` +
-        `--${boundary}--\r\n`;
     const meId = UserStore.getCurrentUser()?.id || "";
-    if (meId) {
-        if (decoration) userDecorations[meId] = decorationToAsset(decoration);
-        else delete userDecorations[meId];
-        fetchedAt.set(meId, Date.now());
-    }
+    if (!meId) return;
     try {
-        await fetchAuthApi("/users/@me/decoration", {
-            method: "PUT",
-            headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
-            body,
-        });
+        await putDecoration(decoration?.hash ?? "null");
+        if (!active || meId !== UserStore.getCurrentUser()?.id) return;
+        ownRevision++;
+        selectedDecoration = decoration;
+        nextFetch.set(meId, Date.now() + DECORATION_FETCH_COOLDOWN);
+        equicord.native.setMemberDecorations?.({ [meId]: decoration ? decorateUrl(decorationToAsset(decoration)) : null });
     } catch (e) {
+        showToast?.("Could not update decoration", "danger");
         log.error("Failed to set Decor decoration", e);
     }
 }
@@ -206,12 +235,28 @@ function openDecorOAuth(): void {
     openExternal?.(url);
 }
 
-function openChangeDecorationModal(): void {
-    let trying: Decoration | null | undefined;
-    void fetchOwnDecorations().then(() => modal.update({ body: render() }));
-    void loadPresets().then(() => modal.update({ body: render() }));
+function currentPreset(current: Decoration) {
+    return presets.find(p => p.id === current.presetId)
+        ?? presets.find(p => p.decorations?.some(d => d.hash === current.hash));
+}
 
-    const tile = (key: string, selected: boolean, children: Equicord.UiNode[]): Equicord.UiNode => ({
+function openChangeDecorationModal(): void {
+    const meId = UserStore.getCurrentUser()?.id;
+    if (!meId) return;
+    let page: "picker" | "guidelines" | "create" | "logout" | "delete" = "picker";
+    let removing: Decoration | undefined;
+    let name = "";
+    let file: DecorationFile | undefined;
+    let preview: string | undefined;
+    let error = "";
+    let busy = false;
+    let closed = false;
+    let trying: Decoration | null | undefined;
+    const token = getToken();
+    const authorized = () => active && UserStore.getCurrentUser()?.id === meId && !!token && token === getToken();
+    const hasPending = () => ownDecorations.some(d => d.reviewed === false);
+
+    const tile = (key: string, selected: boolean, children: Equicord.UiNode[], tooltip?: string): Equicord.UiNode => ({
         type: "stack",
         align: "center",
         justify: "center",
@@ -220,25 +265,84 @@ function openChangeDecorationModal(): void {
         radius: 8,
         border: true,
         active: selected,
-        hover: true,
-        action: `try:${key}`,
+        tooltip,
+        hover: !tooltip,
+        action: tooltip ? undefined : key === "create" ? "create" : `try:${key}`,
+        contextAction: key === "none" || key === "create" ? undefined : `context:${key}`,
         children,
     });
     const decorationTile = (dec: Decoration, selected: boolean): Equicord.UiNode => tile(dec.hash, selected, [
-        { type: "image", src: decorateUrl(decorationToAsset(dec)), size: 64 },
-        ...(dec.reviewed === false ? [{ type: "badge" as const, text: "Pending review" }] : []),
-    ]);
+        { type: "image", src: decorateUrl(decorationToAsset(dec)), size: 64, animated: dec.animated },
+    ], dec.reviewed === false ? "Pending review" : undefined);
 
-    const render = (): Equicord.UiNode => {
+    const back: Equicord.CustomModalFooterButton = { label: "Cancel", variant: "secondary", action: "back" };
+    const view = (): { title: string; body: Equicord.UiNode; footer: Equicord.CustomModalFooterButton[] } => {
+        if (page === "logout" || page === "delete") {
+            const logout = page === "logout";
+            return {
+                title: logout ? "Log Out" : "Delete Decoration",
+                body: { type: "text", text: logout ? "Are you sure you want to log out of Decor?" : `Are you sure you want to delete ${removing?.alt || "this decoration"}?` },
+                footer: [{ ...back, disabled: busy }, { label: logout ? "Log Out" : "Delete", variant: "danger", action: "confirm", disabled: busy }],
+            };
+        }
+        const guidelines: Equicord.UiNode = { type: "button", id: "decor-guidelines", label: "Guidelines", action: "guidelines" };
+        if (page === "guidelines") return {
+            title: "Hold on",
+            body: {
+                type: "stack", gap: 8,
+                children: [
+                    { type: "text", text: "By submitting a decoration, you agree to the guidelines. Not reading these guidelines may get your account suspended from creating more decorations in the future." },
+                    guidelines,
+                ],
+            },
+            footer: [back, { label: "Continue", variant: "primary", action: "agree" }],
+        };
+        const me = UserStore.getCurrentUser();
+        const avatar = me?.id ? avatarUrlFor(me.id, me) : undefined;
+        if (page === "create") return {
+            title: "Create Decoration",
+            body: {
+                type: "stack", gap: 12,
+                children: [
+                    { type: "notice", color: "warn", text: "Make sure your decoration does not violate the guidelines before submitting it." },
+                    guidelines,
+                    {
+                        type: "row", gap: 16, align: "center",
+                        children: [
+                            {
+                                type: "stack", flexGrow: 1, gap: 8,
+                                children: [
+                                    ...(error ? [{ type: "text" as const, text: error, color: "danger" }] : []),
+                                    { type: "heading", title: "File" },
+                                    { type: "row", gap: 8, align: "center", children: [
+                                        { type: "text", text: file?.name || "Choose a file", flexGrow: 1 },
+                                        { type: "button", id: "decor-browse", label: "Browse", action: "browse", disabled: busy },
+                                    ] },
+                                    { type: "text", text: "File should be APNG or PNG.", color: "muted" },
+                                    { type: "heading", title: "Name" },
+                                    { type: "input", id: "decor-name", placeholder: "Companion Cube", value: name, action: "name" },
+                                    { type: "text", text: "This name will be used when referring to this decoration.", color: "muted" },
+                                ],
+                            },
+                            { type: "avatar", userId: meId, name: avatar?.name, src: avatar?.url, size: 80, decorationSrc: preview },
+                        ],
+                    },
+                ],
+            },
+            footer: [
+                { label: "Discord Server", variant: "secondary", action: "discord-server" },
+                { ...back, disabled: busy },
+                { label: "Submit for Review", variant: "primary", action: "submit", disabled: !file || !name || busy || hasPending() },
+            ],
+        };
         const current = trying !== undefined ? trying : selectedDecoration;
         const presetHashes = new Set(presets.flatMap(p => (p.decorations ?? []).map(d => d.hash)));
         const own = ownDecorations.filter(d => !presetHashes.has(d.hash));
-        const activePreset = presets.find(p => p.id === current?.presetId);
+        const activePreset = current && currentPreset(current);
         const author = current?.authorId ? UserStore.getUser(current.authorId) : undefined;
-        const meId = UserStore.getCurrentUser()?.id;
 
         const sections: Equicord.UiNode[] = [
-            { type: "heading", title: "Your Decorations" },
+            { type: "heading", title: "Your Decorations", description: "You can delete your own decorations by right clicking on them." },
             {
                 type: "row",
                 gap: 8,
@@ -246,6 +350,10 @@ function openChangeDecorationModal(): void {
                 children: [
                     tile("none", current === null, [{ type: "text", text: "None", color: "muted" }]),
                     ...own.map(d => decorationTile(d, current?.hash === d.hash)),
+                    tile("create", false, [
+                        { type: "icon", icon: "icons/PlusSmall.svg", size: 24 },
+                        { type: "text", text: "Create", size: 12 },
+                    ], hasPending() ? "You already have a decoration pending review" : undefined),
                 ],
             },
         ];
@@ -269,7 +377,7 @@ function openChangeDecorationModal(): void {
             );
         }
 
-        return {
+        const body: Equicord.UiNode = {
             type: "row",
             gap: 16,
             align: "start",
@@ -281,12 +389,14 @@ function openChangeDecorationModal(): void {
                     width: 200,
                     children: [
                         {
-                            type: "stack",
+                            type: "row",
+                            height: 96,
                             align: "center",
-                            children: [
-                                { type: "avatar", userId: meId, size: 80 },
-                                ...(current ? [{ type: "image" as const, src: decorateUrl(decorationToAsset(current)), size: 96 }] : []),
-                            ],
+                            justify: "center",
+                            children: [{
+                                type: "avatar", userId: me?.id, name: avatar?.name, src: avatar?.url, size: 80,
+                                decorationSrc: current ? decorateUrl(decorationToAsset(current)) : undefined,
+                            }],
                         },
                         ...(activePreset ? [{ type: "heading" as const, title: `Part of the ${activePreset.name} Preset` }] : []),
                         ...(current?.alt ? [{ type: "text" as const, text: current.alt, weight: 600 }] : []),
@@ -296,55 +406,168 @@ function openChangeDecorationModal(): void {
                 },
             ],
         };
+        return {
+            title: "Change Decoration",
+            body,
+            footer: [
+                { label: "Discord Server", variant: "secondary", action: "discord-server" },
+                { label: "Log Out", variant: "danger_secondary", action: "logout" },
+                { label: "Cancel", variant: "secondary", action: "cancel" },
+                { label: "Apply", variant: "primary", disabled: trying === undefined, action: "apply" },
+            ],
+        };
     };
-    const footer = (): Equicord.CustomModalFooterButton[] => [
-        { label: "Discord Server", variant: "secondary", action: "discord-server" },
-        { label: "Log Out", variant: "danger_secondary", action: "logout" },
-        { label: "Cancel", variant: "secondary", action: "cancel" },
-        { label: "Apply", variant: "primary", disabled: trying === undefined, action: "apply" },
-    ];
 
     const modal = openModal({
-        title: "Change Decoration",
+        ...view(),
         size: "lg",
-        body: render(),
-        footer: footer(),
-        onAction(action) {
-            if (action.startsWith("try:")) {
+        onClose() {
+            closed = true;
+        },
+        async onAction(action, value, pointer) {
+            if (closed || !authorized() || busy) return;
+            if (action === "cancel") {
+                closed = true;
+                modal.close();
+                return;
+            }
+            if (action === "back") {
+                page = "picker";
+                removing = undefined;
+                file = undefined;
+                preview = undefined;
+                name = "";
+                error = "";
+            } else if (action === "guidelines") {
+                openExternal?.(GUIDELINES);
+                return;
+            } else if (action === "discord-server") {
+                openExternal?.(`https://discord.gg/${INVITE_KEY}`);
+                return;
+            } else if (page === "logout" && action === "confirm") {
+                ownRevision++;
+                delete authTokens[meId];
+                ownDecorations = [];
+                selectedDecoration = null;
+                void saveTokens();
+                closed = true;
+                modal.close();
+                return;
+            } else if (page === "delete" && action === "confirm" && removing) {
+                const { hash } = removing;
+                if (findDecorationByHash(hash)?.decoration.authorId !== meId) return;
+                busy = true;
+                modal.update(view());
+                try {
+                    await fetchAuthApi(`/decorations/${encodeURIComponent(hash)}`, { method: "DELETE" });
+                    if (!authorized()) return;
+                    ownRevision++;
+                    ownDecorations = ownDecorations.filter(d => d.hash !== hash);
+                    if (selectedDecoration?.hash === hash) {
+                        selectedDecoration = null;
+                        equicord.native.setMemberDecorations?.({ [meId]: null });
+                    }
+                    if (trying?.hash === hash) trying = undefined;
+                } catch (e) {
+                    showToast?.("Could not delete decoration", "danger");
+                    log.error("Failed to delete Decor decoration", e);
+                } finally {
+                    busy = false;
+                }
+                removing = undefined;
+                page = "picker";
+            } else if (page === "guidelines" && action === "agree") {
+                settings.store.agreedToGuidelines = true;
+                page = "create";
+            } else if (page === "create") {
+                if (action === "name") {
+                    name = value ?? "";
+                    modal.update({ footer: view().footer });
+                    return;
+                }
+                if (action === "browse") {
+                    const picked = (await pickFiles({ accept: ".png,.apng" }).catch(() => null))?.[0];
+                    if (!picked || closed || !authorized() || page !== "create") return;
+                    preview = /\.a?png$/i.test(picked.name) ? modal.previewPng(picked.bytes) ?? undefined : undefined;
+                    file = preview ? picked : undefined;
+                    error = preview ? "" : "Choose a valid PNG or APNG up to 4 MB and 2048 x 2048 pixels.";
+                } else if (action === "submit" && file && name && !hasPending()) {
+                    busy = true;
+                    error = "";
+                    modal.update(view());
+                    try {
+                        const response = await putDecoration(name, file);
+                        const created = await response.json<Decoration>();
+                        if (!authorized()) return;
+                        if (!created?.hash) throw new Error("Decor did not return a decoration.");
+                        ownRevision++;
+                        ownDecorations.push(created);
+                        page = "picker";
+                        file = undefined;
+                        preview = undefined;
+                        name = "";
+                    } catch (e) {
+                        error = e instanceof Error ? e.message : "Could not upload decoration";
+                    } finally {
+                        busy = false;
+                    }
+                } else return;
+            } else if (page !== "picker") {
+                return;
+            } else if (pointer && action.startsWith("context:")) {
+                const decoration = findDecorationByHash(action.slice(8))?.decoration;
+                if (!decoration) return;
+                const items: Equicord.UiMenuItem[] = [{
+                    id: "copy-hash",
+                    label: "Copy Decoration Hash",
+                    icon: "icons/Copy.svg",
+                    action: () => copyToClipboard?.(decoration.hash),
+                }];
+                if (decoration.authorId === meId) items.push({
+                    id: "delete",
+                    label: "Delete Decoration",
+                    icon: "icons/Trash.svg",
+                    danger: true,
+                    action() {
+                        if (closed || !authorized() || page !== "picker") return;
+                        removing = decoration;
+                        page = "delete";
+                        modal.update(view());
+                    },
+                });
+                openContextMenu(pointer, "decor-decoration-context-menu", items);
+                return;
+            } else if (action === "create" && !hasPending()) {
+                page = settings.store.agreedToGuidelines ? "create" : "guidelines";
+            } else if (action.startsWith("try:")) {
                 const key = action.slice(4);
                 const dec = key === "none" ? null : findDecorationByHash(key)?.decoration;
                 if (dec === undefined || dec?.reviewed === false) return;
                 trying = dec;
-                modal.update({ body: render(), footer: footer() });
             } else if (action === "copy-preset") {
-                const preset = presets.find(p => p.id === (trying !== undefined ? trying : selectedDecoration)?.presetId);
-                if (!preset) return;
-                copyToClipboard?.(preset.id);
-                showToast?.("Copied to clipboard!", "success");
-            } else if (action === "discord-server") {
-                openExternal?.(`https://discord.gg/${INVITE_KEY}`);
+                const current = trying !== undefined ? trying : selectedDecoration;
+                const id = current && currentPreset(current)?.id;
+                if (!id) return;
+                if (copyToClipboard?.(id)) showToast?.("Copied to clipboard!", "success");
+                else showToast?.("Could not copy to clipboard", "danger");
+                return;
             } else if (action === "logout") {
-                confirmAction({
-                    title: "Log Out",
-                    body: "Are you sure you want to log out of Decor?",
-                    confirmText: "Log Out",
-                    onConfirm() {
-                        const meId = UserStore.getCurrentUser()?.id;
-                        if (meId) delete authTokens[meId];
-                        ownDecorations = [];
-                        selectedDecoration = null;
-                        void saveTokens();
-                        modal.close();
-                    },
-                });
-            } else if (action === "cancel") {
-                modal.close();
+                page = "logout";
             } else if (action === "apply" && trying !== undefined) {
-                void selectDecoration(trying);
+                busy = true;
+                await selectDecoration(trying);
+                closed = true;
                 modal.close();
-            }
+                return;
+            } else return;
+            if (!closed && authorized()) modal.update(view());
         },
     });
+    const refresh = () => {
+        if (!closed && authorized()) modal.update(view());
+    };
+    void fetchOwnDecorations().then(refresh);
+    void loadPresets().then(refresh);
 }
 
 const settings = definePluginSettings({
@@ -435,13 +658,18 @@ definePlugin({
             fetchTimer = undefined;
         }
         fetchQueue.clear();
-        fetchedAt.clear();
-        userDecorations = {};
+        nextFetch.clear();
+        equicord.native.setMemberDecorations?.(null);
         presets = [];
         ownDecorations = [];
         selectedDecoration = null;
         cdnUrl = DEFAULT_CDN_URL;
         clientId = DEFAULT_CLIENT_ID;
+    },
+
+    renderMemberListDecorator({ user, type }) {
+        if (type === "guild" && user?.id) queueUserFetch(user.id);
+        return null;
     },
 
     gateway: {

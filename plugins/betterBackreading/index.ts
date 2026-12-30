@@ -1,4 +1,4 @@
-import { addChatBarButton, updateChatBarButton } from "@api/ChatButtons";
+import { addChatBarButton, openChatBarButtonMenu, updateChatBarButton } from "@api/ChatButtons";
 import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
 import { UserStore } from "@api/Stores";
@@ -40,11 +40,8 @@ function openingPosition(): string {
 
 function updateButtonState(): void {
     if (!removeBtn) return;
-    const active = settings.store.channelOpenScrollMode !== "default";
     updateChatBarButton(BUTTON_ID, {
         tooltip: openingPosition(),
-        active,
-        color: active ? "brand" : "default",
     });
 }
 
@@ -58,20 +55,19 @@ function syncButton(): void {
         updateButtonState();
         return;
     }
-    const active = settings.store.channelOpenScrollMode !== "default";
     removeBtn = addChatBarButton(BUTTON_ID, {
         chat: "any",
         icon: "icons/Clock.svg",
         tooltip: openingPosition(),
         label: "Channel Opening Position",
-        active,
-        color: active ? "brand" : "default",
         onClick() {
-            const current = settings.store.channelOpenScrollMode;
-            const idx = SCROLL_MODES.findIndex(mode => mode.value === current);
-            const next = SCROLL_MODES[(idx + 1) % SCROLL_MODES.length];
-            settings.store.channelOpenScrollMode = next.value;
-            updateButtonState();
+            openChatBarButtonMenu(BUTTON_ID, () => SCROLL_MODES.map(({ label, value }) => ({
+                id: value, label, checked: settings.store.channelOpenScrollMode === value,
+                action() {
+                    settings.store.channelOpenScrollMode = value;
+                    updateButtonState();
+                },
+            })));
         },
         onAuxClick() {
             openModal({ title: "BetterBackreading", size: "lg", body: { type: "plugin_settings", name: "BetterBackreading" } });
@@ -173,6 +169,19 @@ definePlugin({
     tags: ["Chat", "Utility"],
     authors: [EquicordDevs.Etorix],
     settings,
+
+    onBeforeRestRequest(request) {
+        if (settings.store.useDiscordMessageCount || request.method !== "GET") return;
+        const [path, query] = request.url.split("?", 2);
+        if (!/^\/channels\/\d+\/messages$/.test(path)) return;
+        const value = Number(settings.store.messageCount);
+        const count = Number.isFinite(value) ? Math.max(30, Math.min(100, Math.round(value))) : 50;
+        const params = new URLSearchParams(query);
+        const limit = params.get("limit");
+        if (limit !== null && (!/^\d+$/.test(limit) || Number(limit) <= 1)) return;
+        params.set("limit", String(count));
+        request.url = path + "?" + params;
+    },
 
     start() {
         running = true;

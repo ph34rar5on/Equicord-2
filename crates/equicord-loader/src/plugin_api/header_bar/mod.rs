@@ -12,7 +12,7 @@ pub mod title_bar;
 
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,13 @@ static FACTORIES_ASKED: Mutex<Option<Instant>> = Mutex::new(None);
 const FACTORY_GAP: Duration = Duration::from_secs(1);
 static TOOLBAR: OnceLock<Toolbar> = OnceLock::new();
 static APP: AtomicUsize = AtomicUsize::new(0);
+static TOOLBAR_VIEW: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn redraw_toolbar() {
+    let _ = crate::plugin_api::notifications::on_app(|app| {
+        Gpui::notify_view(app, TOOLBAR_VIEW.load(Ordering::Relaxed));
+    });
+}
 const POPOUT_WIDTH: f32 = 320.0;
 const POPOUT_GAP: f32 = 8.0;
 
@@ -338,7 +345,7 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
         let disabled = entry.meta["disabled"].as_bool().unwrap_or(false);
         let picker = collapsible_menu::matches(&entry, collapsible_menu::TOOLBAR);
         let cell = if let (Some(icon_path), false) = (icon, show_label) {
-            let (color, hover, bg) = Gpui::slot_icon_colors(&entry.meta);
+            let (color, hover, bg) = Gpui::bar_icon_colors(&entry.meta, !channel_toolbar);
             let (box_size, icon_size, radius) = if channel_toolbar {
                 (32.0, 20.0, 6.0)
             } else {
@@ -368,6 +375,8 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
                     Err("its tooltip is empty")
                 } else if icon.is_none() {
                     Err("its icon is not in Phoenix's icon set")
+                } else if channel_toolbar && entry.meta["color"].as_str().is_some_and(|name| name != "default") {
+                    Err("it has a custom icon color")
                 } else if channel_toolbar {
                     let selected = entry.meta["selected"]
                         .as_bool()
@@ -562,12 +571,20 @@ extern "C" fn eq_header_bar_post(out: *mut [u64; 4], ch_tag: u64, ch_id: u64, cx
     if ch_tag == 1 {
         crate::plugin_api::extensions::record_active_channel(ch_id);
     }
-    crate::plugin_api::chat_buttons::MAIN_CHANNEL.store(if ch_tag == 1 { ch_id } else { 0 }, Ordering::Relaxed);
+    // Cached sidebar opens on Windows may skip both open_channel and a history fetch.
+    let channel = if ch_tag == 1 { ch_id } else { 0 };
+    let previous = crate::plugin_api::chat_buttons::MAIN_CHANNEL.swap(channel, Ordering::Relaxed);
+    if previous != channel && crate::plugin_api::extensions::is_snowflake(channel) {
+        crate::bridge::dispatch_event("equicord:channel-mounted", json!({ "channelId": channel.to_string() }));
+    }
     if out.is_null() || !gpui::is_ready() {
         return;
     }
-    // SAFETY: the renderer's last argument is its `&mut Context`, which starts with the `&mut App`.
-    APP.store(unsafe { cx.read() }, Ordering::Relaxed);
+    // SAFETY: the header Context starts with the App pointer and its EntityId.
+    unsafe {
+        APP.store(cx.read(), Ordering::Relaxed);
+        TOOLBAR_VIEW.store(cx.add(1).read() as u64, Ordering::Relaxed);
+    }
     // SAFETY: `out` holds the initialized 32-byte `AnyElement` written by the original renderer.
     let orig = unsafe { *out };
     if orig[0] == 0 {

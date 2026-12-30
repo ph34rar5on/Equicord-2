@@ -1,10 +1,10 @@
 const popover = equicord.ui.messagePopover;
 
-export function addMessagePopoverButton(id: string, render: Equicord.MessagePopoverButtonFactory, icon?: string): void;
+export function addMessagePopoverButton(id: string, render: Equicord.MessagePopoverButtonFactory, icon?: string, requiresMessage?: boolean): void;
 export function addMessagePopoverButton(id: string, meta?: Equicord.UiSlotMeta, target?: string): () => void;
-export function addMessagePopoverButton(id: string, render?: Equicord.MessagePopoverButtonFactory | Equicord.UiSlotMeta, iconOrTarget?: string) {
+export function addMessagePopoverButton(id: string, render?: Equicord.MessagePopoverButtonFactory | Equicord.UiSlotMeta, iconOrTarget?: string, requiresMessage?: boolean) {
     return typeof render === "function"
-        ? popover.addMessagePopoverButton(id, render, iconOrTarget)
+        ? popover.addMessagePopoverButton(id, render, iconOrTarget, requiresMessage)
         : popover.add(id, render, iconOrTarget);
 }
 export const updateMessagePopoverButton = popover.update.bind(popover);

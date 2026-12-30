@@ -1,9 +1,8 @@
 import { addContextMenuItem } from "@api/ContextMenu";
 import { sendGatewayPayload } from "@api/Gateway";
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, Settings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { PresenceStore } from "@api/Stores";
-import { readClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -29,8 +28,13 @@ let active = false;
 let removeMenu: (() => void) | null = null;
 
 function getIdsRaw(): string {
-    const stored = Storage.get<string>(IDS_KEY, "");
+    const stored = Storage.get(IDS_KEY, Settings.plugins.IgnoreActivities?.idsList ?? "");
     return typeof stored === "string" ? stored : "";
+}
+
+function activityId(activity: { application_id?: string; type?: number; name?: string; }) {
+    if (activity.application_id) return activity.application_id;
+    if (activity.type === 0 && activity.name) return "game:" + activity.name;
 }
 
 function parseIds(): Set<string> {
@@ -71,7 +75,6 @@ function isActivityTypeIgnored(type: number, appId?: string): boolean {
 function isActivityIgnored(act: Record<string, any>): boolean {
     const type = typeof act?.type === "number" ? act.type : -1;
     const appId = typeof act?.application_id === "string" ? act.application_id : undefined;
-    const name = typeof act?.name === "string" ? act.name : undefined;
 
     if (isActivityTypeIgnored(type, appId)) return true;
 
@@ -81,12 +84,19 @@ function isActivityIgnored(act: Record<string, any>): boolean {
         if (isInIgnored) {
             return !(Number(settings.store.listMode) === FilterMode.Whitelist && parseIds().has(appId));
         }
-    } else if (name) {
-        if (ignored.some(a => a?.id === name || a?.name === name)) {
-            return true;
-        }
+    } else if (type === ActivitiesTypes.Game && act.name) {
+        const id = activityId(act);
+        return ignored.some(a => a?.id === id || (a?.type === ActivitiesTypes.Game && a.id === act.name));
     }
     return false;
+}
+
+function filterActivities(presence: Record<string, any>): boolean {
+    if (!Array.isArray(presence?.activities)) return false;
+    const kept = presence.activities.filter((activity: Record<string, any>) => !isActivityIgnored(activity));
+    if (kept.length === presence.activities.length) return false;
+    presence.activities = kept;
+    return true;
 }
 
 function recalculateActivities(): void {
@@ -104,20 +114,6 @@ function recalculateActivities(): void {
     } catch {
         // Gateway may not be connected yet.
     }
-}
-
-function findCustomRpcCandidateId(): string | null {
-    const activities = PresenceStore.getStatus()?.activities;
-    if (Array.isArray(activities)) {
-        for (const act of activities) {
-            if (typeof act?.application_id === "string" && /^\d{17,20}$/.test(act.application_id)) {
-                return act.application_id;
-            }
-        }
-    }
-    const clip = (readClipboard?.() ?? "").trim();
-    if (/^\d{17,20}$/.test(clip)) return clip;
-    return null;
 }
 
 const settings = definePluginSettings({
@@ -142,8 +138,12 @@ const settings = definePluginSettings({
         },
         onAction(action: string) {
             if (action === "import") {
-                const id = findCustomRpcCandidateId();
-                if (!id) {
+                const rpc = Settings.plugins.CustomRPC;
+                const profiles = rpc?.profiles;
+                const selected = rpc?.selectedProfileId;
+                const profile = Array.isArray(profiles) ? profiles.find(p => p?.id === selected) ?? profiles[0] : undefined;
+                const id = profile?.appID;
+                if (typeof id !== "string" || !/^\d{16,21}$/.test(id)) {
                     showToast?.("CustomRPC application ID is not set.", "critical");
                     return;
                 }
@@ -179,16 +179,27 @@ const settings = definePluginSettings({
                     action: "set-ids",
                 },
             ];
-            if (ignored.length > 0) {
+            const activities = new Map(ignored.map(a => [a.id, a.name]));
+            for (const activity of PresenceStore.getStatus()?.activities ?? []) {
+                const id = activityId(activity);
+                if (id && !activities.has(id)) activities.set(id, activity.name);
+            }
+            if (activities.size) {
                 children.push({ type: "divider" });
-                for (const act of ignored) {
+                for (const [id, name] of activities) {
+                    const hidden = ignored.some(a => a.id === id);
                     children.push({
                         type: "row",
                         gap: 8,
                         justify: "between",
                         children: [
-                            { type: "text", text: `${act.name || act.id} (${act.id})`, size: 12 },
-                            { type: "button", id: `unignore-${act.id}`, label: "Enable Activity", icon: "icons/Eye.svg", variant: "secondary", size: "small", action: `unignore:${act.id}` },
+                            { type: "text", text: id.startsWith("game:") ? name : name && name !== id ? `${name} (${id})` : id, size: 12 },
+                            {
+                                type: "button", id: `activity-${id}`, variant: "secondary", size: "small",
+                                label: hidden ? "Enable Activity" : "Disable Activity",
+                                icon: hidden ? "icons/Eye.svg" : "icons/EyeSlash.svg",
+                                action: hidden ? `unignore:${id}` : `ignore:${id}`,
+                            },
                         ],
                     });
                 }
@@ -199,6 +210,14 @@ const settings = definePluginSettings({
             if (action === "set-ids" && typeof value === "string") {
                 const ids = Array.from(new Set(value.split(",").map(id => id.trim()).filter(Boolean)));
                 Storage.set(IDS_KEY, ids.join(", "));
+                recalculateActivities();
+            } else if (action.startsWith("ignore:")) {
+                const id = action.slice("ignore:".length);
+                const activity = PresenceStore.getStatus()?.activities?.find(a => activityId(a) === id);
+                const ignored = getIgnoredActivities();
+                if (!activity || ignored.some(a => a.id === id)) return;
+                const type = activity.application_id ? ActivitiesTypes.Embedded : ActivitiesTypes.Game;
+                settings.store.ignoredActivities = [...ignored, { id, name: activity.name || id, type }];
                 recalculateActivities();
             } else if (action.startsWith("unignore:")) {
                 const targetId = action.slice("unignore:".length);
@@ -283,13 +302,11 @@ definePlugin({
     },
 
     gatewaySendBefore: {
+        IDENTIFY(d: Record<string, any>) {
+            if (filterActivities(d?.presence)) return d;
+        },
         PRESENCE_UPDATE(d: Record<string, any>) {
-            if (!Array.isArray(d?.activities) || d.activities.length === 0) return;
-            const kept = d.activities.filter((act: Record<string, any>) => !isActivityIgnored(act));
-            if (kept.length !== d.activities.length) {
-                d.activities = kept;
-                return d;
-            }
+            if (filterActivities(d)) return d;
         },
     },
 });

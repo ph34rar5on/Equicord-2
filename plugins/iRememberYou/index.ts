@@ -4,6 +4,7 @@ import * as Storage from "@api/Storage";
 import { ChannelStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
 import { copyToClipboard } from "@utils/clipboard";
 import { EquicordDevs } from "@utils/constants";
+import { openUserProfile } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 interface RememberedUser {
@@ -45,22 +46,43 @@ function remember(user: Record<string, any> | undefined, guildId = "dm", isOwner
         id,
         username,
         tag: discriminator && discriminator !== "0" ? `${username}#${discriminator}` : username,
-        iconURL: avatar ? `https://cdn.discordapp.com/avatars/${id}/${avatar}.png` : group.users[id]?.iconURL,
+        iconURL: avatar ? `https://cdn.discordapp.com/avatars/${id}/${avatar}.png` : avatar === null ? undefined : group.users[id]?.iconURL,
         extra: { isOwner: isOwner || group.users[id]?.extra?.isOwner, updatedAt: Date.now() },
     };
     dirty = true;
 }
 
-function rememberGuild(guild: Record<string, any>, users?: Map<string, Record<string, any>>) {
-    if (!guild?.id || !guild.owner_id) return;
-    remember(users?.get(guild.owner_id) ?? UserStore.getUser(guild.owner_id), guild.id, true);
-    if (guild.owner_id === UserStore.getCurrentUser()?.id && Array.isArray(guild.members)) {
-        for (const member of guild.members.slice(0, 1000)) {
-            const user = member.user ?? (member.user_id && (users?.get(member.user_id) ?? UserStore.getUser(member.user_id)));
-            if (user) remember(user, guild.id);
+function rememberGuild(guild: Record<string, any>, users?: Map<string, Record<string, any>>, merged?: Record<string, any>[]) {
+    if (!guild?.id) return;
+    const group = groups[guild.id];
+    if (group && guild.owner_id) {
+        for (const user of Object.values(group.users)) {
+            if (user.extra?.isOwner && user.id !== guild.owner_id) {
+                delete user.extra.isOwner;
+                dirty = true;
+            }
         }
     }
-    if (groups[guild.id] && guild.name) groups[guild.id].name = guild.name;
+    if (guild.owner_id) remember(users?.get(guild.owner_id) ?? UserStore.getUser(guild.owner_id), guild.id, true);
+    if (guild.owner_id && guild.owner_id === UserStore.getCurrentUser()?.id) {
+        const seen = new Set<string>();
+        for (const members of [guild.members, merged]) {
+            if (!Array.isArray(members)) continue;
+            for (const member of members) {
+                if (seen.size >= 1000) break;
+                const id = member?.user?.id ?? member?.user_id;
+                if (!id || seen.has(id)) continue;
+                const user = member.user?.username ? member.user : users?.get(id) ?? UserStore.getUser(id);
+                if (!user?.username || user.bot) continue;
+                seen.add(id);
+                remember(user, guild.id);
+            }
+        }
+    }
+    if (groups[guild.id] && guild.name && groups[guild.id].name !== guild.name) {
+        groups[guild.id].name = guild.name;
+        dirty = true;
+    }
 }
 
 function formatSeen(ts?: number): string {
@@ -81,6 +103,9 @@ function userRow(key: string, u: RememberedUser, owner = false): Equicord.UiNode
             u.iconURL ? { type: "image", src: u.iconURL, size: 24, radius: 12 } : { type: "avatar", userId: u.id, name: u.username, size: 24 },
             { type: "user_mention", userId: u.id, name: u.tag },
             { type: "text", text: (owner ? "(owner) " : "") + formatSeen(u.extra?.updatedAt), color: "muted" },
+            ...(openUserProfile ? [{
+                type: "button" as const, id: `profile-${key}-${u.id}`, label: "View Profile", size: "small" as const, action: `profile:${u.id}`,
+            }] : []),
             {
                 type: "button", id: `copy-${key}-${u.id}`, label: u.id, tooltip: "Copy User ID",
                 variant: "secondary", size: "small", action: `copy:${u.id}`,
@@ -94,18 +119,13 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Provides a list of users you have mentioned or replied to, or those who own the servers you belong to (owner*), or are members of your guild",
         render(): Equicord.UiNode {
-            const list = Object.values(groups)
-                .map(group => ({ name: group.name, id: group.id, users: Object.values(group.users) }))
-                .sort((a, b) => b.users.length - a.users.length);
+            const list = Object.values(groups).map(group => ({ ...group, users: Object.values(group.users) }));
+            const matches = filterQuery ? list.flatMap(group => group.users
+                .filter(user => user.tag.includes(filterQuery) || user.username.includes(filterQuery))
+                .map(user => userRow(`search-${group.id}`, user))) : [];
             const rows: Equicord.UiNode[] = [];
-            if (filterQuery) {
-                for (const { id, users } of list) {
-                    for (const user of users) {
-                        if (user.tag.includes(filterQuery) || user.username.includes(filterQuery)) rows.push(userRow("search-" + id, user));
-                    }
-                }
-            }
             if (!list.length) rows.push({ type: "text", text: "It's empty right now", color: "muted" });
+            list.sort((a, b) => b.users.length - a.users.length);
             for (const { id: key, name, users } of list) {
                 const heading: Equicord.UiNode[] = [{ type: "text", text: name, weight: 600 }];
                 if (key !== "dm") heading.push({
@@ -120,6 +140,7 @@ const settings = definePluginSettings({
                 gap: 8,
                 children: [
                     { type: "input", id: "filter-users", value: filterQuery, placeholder: "Filter by tag, username", action: "filter" },
+                    ...(filterQuery ? [{ type: "scroll" as const, id: "remembered-matches", maxHeight: 200, gap: 4, children: matches }] : []),
                     {
                         type: "card",
                         bordered: true,
@@ -132,6 +153,8 @@ const settings = definePluginSettings({
         onAction(action: string, value?: string) {
             if (action === "filter") {
                 filterQuery = value ?? "";
+            } else if (action.startsWith("profile:")) {
+                openUserProfile?.(action.slice(8));
             } else if (action.startsWith("copy:")) {
                 const id = action.slice(5);
                 copyToClipboard?.(id);
@@ -145,7 +168,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "IRememberYou",
-    description: "Locally saves everyone you've been communicating with (including servers), in case of lose",
+    description: "Keep a local list of people you mention or reply to, grouped by server.",
     authors: [EquicordDevs.zoodogood, EquicordDevs.keircn, EquicordDevs.tt],
     tags: ["Chat", "Servers"],
     settings,
@@ -191,24 +214,24 @@ definePlugin({
     },
 
     onBeforeRestRequest(req) {
-        if (req.method !== "POST" || !/^\/channels\/(\d+)\/messages(?:\?|$)/.test(req.url)) return;
+        if (req.method !== "POST") return;
+        const channelId = req.url.match(/^\/channels\/(\d+)\/messages(?:\?|$)/)?.[1];
         const ref = req.body?.message_reference;
-        if (ref?.channel_id && ref?.message_id) {
-            const replied = MessageStore.getMessage(String(ref.channel_id), String(ref.message_id));
-            if (replied?.author) {
-                const guildId = ChannelStore.getChannel(String(ref.channel_id))?.guild_id;
-                remember(replied.author, guildId);
-            }
-        }
+        if (!channelId || !ref?.message_id || ref.type === 1) return;
+        const replied = MessageStore.getMessage(String(ref.channel_id ?? channelId), String(ref.message_id));
+        if (replied?.author) remember(replied.author, ChannelStore.getChannel(channelId)?.guild_id);
     },
 
     gateway: {
         READY(data: Record<string, any>) {
             const users = new Map<string, Record<string, any>>();
             for (const user of data.users ?? []) users.set(user.id, user);
-            for (const guild of data.guilds ?? []) rememberGuild(guild, users);
+            for (const [index, guild] of (data.guilds ?? []).entries()) rememberGuild(guild, users, data.merged_members?.[index]);
         },
         GUILD_CREATE(guild: Record<string, any>) {
+            rememberGuild(guild);
+        },
+        GUILD_UPDATE(guild: Record<string, any>) {
             rememberGuild(guild);
         },
     },

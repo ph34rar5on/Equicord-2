@@ -4,6 +4,7 @@ import { pickJson, saveJson } from "@api/Files";
 import { definePluginSettings } from "@api/Settings";
 import { GuildStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { confirmAction } from "@utils/modal";
 import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -18,6 +19,7 @@ interface SavedEmoji {
 }
 
 const DATA_COLLECTION_NAME = "whitelisted-emojis";
+const collapsed = new Set<string>();
 let draftEmoji = "";
 let allowedList: SavedEmoji[] = [];
 
@@ -43,11 +45,27 @@ function guildEmojis(guildId: string): SavedEmoji[] {
     }));
 }
 
+function findGuildEmoji(id: string): SavedEmoji | undefined {
+    for (const guild of GuildStore.getGuilds()) {
+        if (!guild.emojis?.some((emoji: { id: string }) => emoji.id === id)) continue;
+        return guildEmojis(guild.id).find(emoji => emoji.id === id);
+    }
+}
+
 function parseDraft(raw: string): SavedEmoji {
     const custom = /^<(a?):([a-zA-Z0-9_]+):(\d+)>$/.exec(raw);
-    if (custom) return { type: "emoji", id: custom[3], name: custom[2], animated: !!custom[1] };
+    const id = custom?.[3] ?? (/^\d+$/.test(raw) ? raw : "");
+    if (id) {
+        const item = findGuildEmoji(id);
+        if (item) return item;
+        return { type: "emoji", id, name: custom?.[2] ?? raw, animated: !!custom?.[1] };
+    }
+    const alias = /^:([\w+-]+):$/.exec(raw)?.[1];
+    const unicode = equicord.native.emojiForShortcode?.((alias ?? raw).toLowerCase());
+    const name = equicord.native.shortcodeForEmoji?.(unicode || raw);
+    if (name) return { type: "emoji", id: "", name, surrogates: unicode || raw };
     if (/^\p{Extended_Pictographic}/u.test(raw)) return { type: "emoji", id: "", name: raw, surrogates: raw };
-    return { type: "emoji", id: /^\d+$/.test(raw) ? raw : "", name: raw };
+    return { type: "emoji", id: "", name: alias ?? raw };
 }
 
 const settings = definePluginSettings({
@@ -70,7 +88,41 @@ const settings = definePluginSettings({
         type: OptionType.COMPONENT,
         description: "Whitelisted Emojis",
         render: (): Equicord.UiNode => {
-            const list = allowedList;
+            const groups = new Map<string, SavedEmoji[]>();
+            for (const item of allowedList) {
+                const key = item.guildId || "default";
+                const entries = groups.get(key) ?? [];
+                entries.push(item);
+                groups.set(key, entries);
+            }
+            const rows: Equicord.UiNode[] = [];
+            for (const [key, entries] of groups) {
+                const name = key === "default" ? "Default" : GuildStore.getGuild(key)?.name || key;
+                rows.push({
+                    type: "row", gap: 8, justify: "between",
+                    children: [
+                        { type: "button", id: `we-toggle-${key}`, label: `${name} (${entries.length})`, icon: collapsed.has(key) ? "icons/ChevronSmallRight.svg" : "icons/ChevronSmallDown.svg", action: `toggle:${key}` },
+                        { type: "button", id: `we-clear-${key}`, label: "Remove All", variant: "danger_secondary", size: "small", action: `clear:${key}` },
+                    ],
+                });
+                if (collapsed.has(key)) continue;
+                for (const item of entries) {
+                    const label: Equicord.UiNode[] = [];
+                    if (/^\d+$/.test(item.id)) {
+                        label.push({ type: "image", src: `https://cdn.discordapp.com/emojis/${item.id}.${item.animated ? "gif" : "webp"}?size=64`, size: 24 });
+                    }
+                    const text = item.surrogates && item.surrogates !== item.name ? `${item.surrogates} ${item.name}` : item.name;
+                    label.push({ type: "text", text, size: 13 });
+                    rows.push({
+                        type: "row", gap: 8, justify: "between",
+                        children: [
+                            { type: "row", gap: 6, children: label },
+                            { type: "button", id: `we-del-${item.name}`, label: "Remove", icon: "icons/Trash.svg", variant: "danger_secondary", size: "small", action: `remove:${item.name}` },
+                        ],
+                    });
+                }
+            }
+            if (!rows.length) rows.push({ type: "text", text: "No emojis in the whitelist.", size: 12, color: "muted" });
             return {
                 type: "card",
                 gap: 8,
@@ -85,17 +137,7 @@ const settings = definePluginSettings({
                             { type: "button", id: "we-add", label: "Whitelist", icon: "icons/PlusSmall.svg", variant: "primary", size: "small", action: "add" },
                         ],
                     },
-                    ...(list.length === 0
-                        ? [{ type: "text" as const, text: "No emojis in the whitelist.", size: 12, color: "muted" as const }]
-                        : list.map((e): Equicord.UiNode => ({
-                              type: "row",
-                              gap: 8,
-                              justify: "between",
-                              children: [
-                                  { type: "text", text: e.surrogates ? `${e.name} ${e.surrogates}` : e.name, size: 13 },
-                                  { type: "button", id: `we-del-${e.name}`, label: "Remove", icon: "icons/Trash.svg", variant: "danger_secondary", size: "small", action: `remove:${e.name}` },
-                              ],
-                          }))),
+                    ...rows,
                 ],
             };
         },
@@ -111,6 +153,13 @@ const settings = definePluginSettings({
                     notifyToast(`Added "${item.name}" to the list`, "success");
                 }
                 draftEmoji = "";
+            } else if (action.startsWith("toggle:")) {
+                const key = action.slice(7);
+                if (!collapsed.delete(key)) collapsed.add(key);
+            } else if (action.startsWith("clear:")) {
+                const key = action.slice(6);
+                collapsed.delete(key);
+                saveWhitelist(allowedList.filter(item => (item.guildId || "default") !== key));
             } else if (action.startsWith("remove:")) {
                 const target = action.slice("remove:".length);
                 saveWhitelist(allowedList.filter(e => e.name !== target));
@@ -145,22 +194,30 @@ const settings = definePluginSettings({
             children: [{ type: "button", id: "we-import", label: "Import Emojis", icon: "icons/Upload.svg", variant: "secondary", size: "small", action: "import" }],
         }),
         onAction: action => {
-            if (action === "import") {
-                pickJson()
-                    .then(text => {
+            if (action !== "import") return;
+            confirmAction({
+                title: "Import Emojis",
+                body: "Replace your current whitelist?",
+                confirmText: "Import",
+                async onConfirm() {
+                    try {
+                        const text = await pickJson();
                         if (!text) return;
                         const parsed = JSON.parse(text);
-                        if (parsed && typeof parsed === "object" && Array.isArray(parsed.emojis)) {
+                        if (Array.isArray(parsed?.emojis) && parsed.emojis.every((item: SavedEmoji) =>
+                            typeof item?.name === "string" && item.name && (!item.guildId || typeof item.guildId === "string")
+                        )) {
+                            collapsed.clear();
                             saveWhitelist(parsed.emojis);
                             notifyToast("Successfully imported emojis", "success");
                         } else {
                             notifyToast("Invalid JSON data", "danger");
                         }
-                    })
-                    .catch(err => {
+                    } catch (err) {
                         notifyToast(`Failed to import emojis: ${err}`, "danger");
-                    });
-            }
+                    }
+                },
+            });
         },
     },
     resetEmojis: {
@@ -172,10 +229,17 @@ const settings = definePluginSettings({
             children: [{ type: "button", id: "we-reset", label: "Reset Emojis", icon: "icons/Trash.svg", variant: "danger", size: "small", action: "reset" }],
         }),
         onAction: action => {
-            if (action === "reset") {
-                saveWhitelist([]);
-                notifyToast("Reset emojis", "success");
-            }
+            if (action !== "reset") return;
+            confirmAction({
+                title: "Reset Emojis",
+                body: "Remove all emojis from your whitelist?",
+                confirmText: "Reset",
+                onConfirm() {
+                    collapsed.clear();
+                    saveWhitelist([]);
+                    notifyToast("Reset emojis", "success");
+                },
+            });
         },
     },
 });
@@ -218,26 +282,22 @@ definePlugin({
         "guild-context": guildContextPatch,
         "expression-picker"(children, { emojiId }) {
             if (!emojiId) return;
-            for (const guild of GuildStore.getGuilds()) {
-                if (!guild.emojis?.some((emoji: any) => emoji.id === emojiId)) continue;
-                const item = guildEmojis(guild.id).find(emoji => emoji.id === emojiId);
-                if (!item) return;
-                const listed = allowedList.some(emoji => emoji.name === item.name);
-                children.push([{
-                    id: "white-list-emoji",
-                    label: listed ? "Remove from Whitelist" : "Add to Whitelist",
-                    onClick() {
-                        if (listed) {
-                            saveWhitelist(allowedList.filter(emoji => emoji.name !== item.name));
-                            notifyToast(`Removed "${item.name}" from the list`);
-                        } else {
-                            saveWhitelist([...allowedList, item]);
-                            notifyToast(`Added "${item.name}" to the list`);
-                        }
-                    },
-                }]);
-                return;
-            }
+            const item = findGuildEmoji(emojiId);
+            if (!item) return;
+            const listed = allowedList.some(emoji => emoji.name === item.name);
+            children.push([{
+                id: "white-list-emoji",
+                label: listed ? "Remove from Whitelist" : "Add to Whitelist",
+                onClick() {
+                    if (listed) {
+                        saveWhitelist(allowedList.filter(emoji => emoji.name !== item.name));
+                        notifyToast(`Removed "${item.name}" from the list`);
+                    } else {
+                        saveWhitelist([...allowedList, item]);
+                        notifyToast(`Added "${item.name}" to the list`);
+                    }
+                },
+            }]);
         },
     },
 
@@ -247,6 +307,7 @@ definePlugin({
 
     stop() {
         draftEmoji = "";
+        collapsed.clear();
         allowedList = [];
     },
 });

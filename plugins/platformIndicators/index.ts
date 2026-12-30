@@ -137,8 +137,7 @@ function recordClientStatus(userId: unknown, cs: Record<string, unknown> | undef
             active[k] = v;
         }
     }
-    if (Object.keys(active).length > 0) platforms.set(userId, active);
-    else platforms.delete(userId);
+    platforms.set(userId, active);
 }
 
 function recordOwnSessions(sessions: unknown, selfId?: string): void {
@@ -162,7 +161,7 @@ function recordOwnSessions(sessions: unknown, selfId?: string): void {
 
 function getClientStatus(userId: string): Record<string, string> | undefined {
     const cached = platforms.get(userId);
-    if (cached && Object.keys(cached).length > 0) return cached;
+    if (cached) return cached;
     const storePresence = PresenceStore.getPresence(userId);
     if (storePresence?.client_status && typeof storePresence.client_status === "object") {
         recordClientStatus(userId, storePresence.client_status);
@@ -171,17 +170,38 @@ function getClientStatus(userId: string): Record<string, string> | undefined {
     return undefined;
 }
 
-function recordMergedPresences(merged?: { friends?: any[]; guilds?: any[][] }): void {
-    if (!merged || typeof merged !== "object") return;
-    if (Array.isArray(merged.friends)) {
-        for (const p of merged.friends) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
-    }
-    if (Array.isArray(merged.guilds)) {
-        for (const gp of merged.guilds) {
-            if (!Array.isArray(gp)) continue;
-            for (const p of gp) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
-        }
-    }
+interface Presence {
+    user?: { id?: string };
+    user_id?: string;
+    status?: string;
+    client_status?: Record<string, unknown>;
+}
+
+interface PresenceBatch {
+    sessions?: unknown[];
+    user?: { id?: string };
+    presences?: Presence[];
+    merged_presences?: { friends?: Presence[]; guilds?: Presence[][] };
+    guilds?: { presences?: Presence[] }[];
+}
+
+function recordPresence(p?: Presence, fallbackId?: string): void {
+    recordClientStatus(p?.user?.id ?? p?.user_id ?? fallbackId, p?.status === "offline" ? {} : p?.client_status);
+}
+
+function recordPresences(presences?: Presence[]): void {
+    if (!Array.isArray(presences)) return;
+    for (const p of presences) recordPresence(p);
+}
+
+function recordBatch(data: PresenceBatch): void {
+    recordPresences(data?.presences);
+    recordPresences(data?.merged_presences?.friends);
+    for (const group of data?.merged_presences?.guilds ?? []) recordPresences(group);
+    for (const guild of data?.guilds ?? []) recordPresences(guild?.presences);
+    if (data?.sessions) recordOwnSessions(data.sessions, data.user?.id);
+    refreshMemberListDecorators();
+    refreshMessageDecorations();
 }
 
 definePlugin({
@@ -222,68 +242,35 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: {
-            user?: { id?: string };
-            sessions?: unknown[];
-            presences?: any[];
-            merged_presences?: { friends?: any[]; guilds?: any[][] };
-            guilds?: { presences?: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }[] }[];
-        }) {
-            if (Array.isArray(data?.sessions)) {
-                recordOwnSessions(data.sessions, data.user?.id);
-            }
-            if (Array.isArray(data?.presences)) {
-                for (const p of data.presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
-            }
-            recordMergedPresences(data?.merged_presences);
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    if (!Array.isArray(g?.presences)) continue;
-                    for (const p of g.presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
-                }
-            }
-            refreshMessageDecorations();
+        READY(data: PresenceBatch) {
+            platforms.clear();
+            recordBatch(data);
         },
-        READY_SUPPLEMENTAL(data: {
-            merged_presences?: { friends?: any[]; guilds?: any[][] };
-            guilds?: { presences?: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }[] }[];
-        }) {
-            recordMergedPresences(data?.merged_presences);
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    if (!Array.isArray(g?.presences)) continue;
-                    for (const p of g.presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
-                }
-            }
-            refreshMessageDecorations();
-        },
-        GUILD_CREATE(g: { presences?: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }[] }) {
-            if (!Array.isArray(g?.presences)) return;
-            for (const p of g.presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
-            refreshMessageDecorations();
-        },
+        READY_SUPPLEMENTAL: recordBatch,
+        GUILD_CREATE: recordBatch,
+        GUILD_MEMBERS_CHUNK: recordBatch,
         GUILD_MEMBER_LIST_UPDATE(data: { ops?: { item?: any; items?: any[] }[] }) {
             for (const op of data?.ops ?? []) {
                 for (const item of op.items ?? [op.item]) {
-                    recordClientStatus(item?.member?.user?.id, item?.member?.presence?.client_status);
+                    recordPresence(item?.member?.presence, item?.member?.user?.id ?? item?.member?.user_id);
                 }
             }
+            refreshMemberListDecorators();
             refreshMessageDecorations();
         },
-        PRESENCE_UPDATE(p: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }) {
+        PRESENCE_UPDATE(p: Presence) {
             const uid = p?.user?.id ?? p?.user_id;
-            recordClientStatus(uid, p?.client_status);
             if (typeof uid !== "string") return;
+            recordPresence(p);
             refreshMemberListDecorators(uid);
             refreshMessageDecorations(uid);
         },
-        PRESENCES_REPLACE(presences: { user?: { id?: string }; user_id?: string; client_status?: Record<string, unknown> }[]) {
-            if (!Array.isArray(presences)) return;
-            for (const p of presences) recordClientStatus(p?.user?.id ?? p?.user_id, p?.client_status);
-            refreshMessageDecorations();
+        PRESENCES_REPLACE(presences: Presence[]) {
+            recordBatch({ presences });
         },
         SESSIONS_REPLACE(sessions: unknown[]) {
             recordOwnSessions(sessions);
+            refreshMemberListDecorators(UserStore.getCurrentUser()?.id);
             refreshMessageDecorations();
         },
     },

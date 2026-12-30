@@ -1,17 +1,28 @@
 import { ApplicationCommandInputType, sendBotMessage } from "@api/Commands";
 import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { isPluginEnabled } from "@api/PluginManager";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
-import { UserStore } from "@api/Stores";
+import { PresenceStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import { registerStyle } from "@api/Styles";
+import { addSurfacePropsProvider } from "@api/SurfaceClasses";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { showAlert } from "@utils/modal";
-import { showToast } from "@utils/native";
+import { openExternal, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 interface StandingMeta {
     label: string;
     icon: string;
     color: "positive" | "danger" | "muted" | "default";
+}
+
+interface OwnActivityButton {
+    id: string;
+    label: string;
+    url?: string;
+    metadataPath?: string;
+    index: number;
 }
 
 const STANDING_CONFIG: Record<number, StandingMeta> = {
@@ -23,9 +34,80 @@ const STANDING_CONFIG: Record<number, StandingMeta> = {
 };
 
 let standing = STANDING_CONFIG[100];
+let soundpackToClassic: Record<string, string> | null = null;
+let removeStyle: (() => void) | undefined;
+let removeGifPicker: (() => void) | undefined;
+let typingTimer: number | undefined;
+let typingChannel: string | null = null;
+const ownButtonLookup = new Map<string, OwnActivityButton>();
+
+function stopGifTyping() {
+    if (typingTimer !== undefined) clearInterval(typingTimer);
+    typingTimer = undefined;
+    typingChannel = null;
+}
+
+function sendGifTyping() {
+    if (!typingChannel || typingChannel !== SelectedChannelStore.getChannelId() || !settings.store.gifPickerTyping) {
+        stopGifTyping();
+        return;
+    }
+    void RestAPI.post({ url: `/channels/${typingChannel}/typing` }).catch(() => {});
+}
 
 function textProcessing(text: string): string {
     return text.replace(/(^|\n)(\s*)([*+-])\s+/g, "$1$2\\$3 ");
+}
+
+function isHttpUrl(value: unknown): value is string {
+    return typeof value === "string" && /^https?:\/\//i.test(value) && URL.canParse(value);
+}
+
+function getSoundpackToClassic(): Record<string, string> {
+    if (soundpackToClassic) return soundpackToClassic;
+    const map: Record<string, string> = {};
+    for (const pack of equicord.audio.soundpacks()) {
+        if (pack === "classic") continue;
+        const variants = equicord.audio.getSoundpackMap(pack);
+        for (const [classicName, variantName] of Object.entries(variants)) {
+            if (variantName && variantName !== classicName) {
+                map[variantName] = classicName;
+            }
+        }
+    }
+    soundpackToClassic = map;
+    return map;
+}
+
+function getOwnActivityButtons(userId: string): OwnActivityButton[] {
+    const activities = PresenceStore.getPresence(userId)?.activities
+        ?? PresenceStore.getStatus()?.activities;
+    if (!Array.isArray(activities)) return [];
+    const out: OwnActivityButton[] = [];
+    for (let aIdx = 0; aIdx < activities.length; aIdx++) {
+        const activity = activities[aIdx];
+        const buttons = Array.isArray(activity?.buttons) ? activity.buttons : [];
+        const urls = Array.isArray(activity?.metadata?.button_urls) ? activity.metadata.button_urls : [];
+        const metadataPath = [userId, activity?.session_id, activity?.id].every(
+            id => typeof id === "string" && /^[\w-]+$/.test(id),
+        )
+            ? `/users/${userId}/sessions/${activity.session_id}/activities/${activity.id}/metadata`
+            : undefined;
+        for (let idx = 0; idx < buttons.length; idx++) {
+            const btn = buttons[idx];
+            const label = typeof btn === "string" ? btn : typeof btn?.label === "string" ? btn.label : "";
+            const url = isHttpUrl(urls[idx]) ? urls[idx] : isHttpUrl(btn?.url) ? btn.url : undefined;
+            if (!label || (!url && !metadataPath)) continue;
+            out.push({
+                id: `own-activity-btn-${aIdx}-${idx}`,
+                label,
+                url,
+                metadataPath,
+                index: idx,
+            });
+        }
+    }
+    return out;
 }
 
 async function fetchStandingMeta(): Promise<StandingMeta> {
@@ -71,7 +153,7 @@ async function openAccountStanding(): Promise<void> {
             [
                 `Account: ${user.global_name || user.username || displayName} (${user.id || "?"})`,
                 `Verified: ${user.verified ? "Yes" : "No"} | 2FA Enabled: ${user.mfa_enabled ? "Yes" : "No"}`,
-                "Safety Hub details were unavailable; check User Settings → Privacy & Safety for full standing.",
+                "Safety Hub details were unavailable; check User Settings -> Privacy & Safety for full standing.",
             ].join("\n"),
         );
     } catch {
@@ -98,6 +180,16 @@ const addAutoCorrectMenuItem: NavContextMenuPatchCallback = children => {
     }
 };
 
+function updateStyles() {
+    const hidden = [
+        settings.store.removeActivitySection && "#member-activity-section",
+        settings.store.disableAdoptTagPrompt && "#guild-tag-available-coachmark, #guild-tag-available-coachmark-card",
+        settings.store.removeChannelSuggestions && "#favorites-suggestions",
+    ].filter(Boolean);
+    removeStyle?.();
+    removeStyle = hidden.length ? registerStyle("equi-tweaks", hidden.join(", ") + " { display: none; }") : undefined;
+}
+
 const settings = definePluginSettings({
     noMirroredCamera: {
         type: OptionType.BOOLEAN,
@@ -108,7 +200,7 @@ const settings = definePluginSettings({
     removeActivitySection: {
         type: OptionType.BOOLEAN,
         description: "Removes the activity section above member list",
-        restartNeeded: true,
+        onChange: updateStyles,
         default: false,
     },
     showYourOwnActivityButtons: {
@@ -155,7 +247,7 @@ const settings = definePluginSettings({
     disableAdoptTagPrompt: {
         type: OptionType.BOOLEAN,
         description: "Disable the prompt to adopt tags",
-        restartNeeded: true,
+        onChange: updateStyles,
         default: false,
     },
     disableHolidayNotifications: {
@@ -184,8 +276,8 @@ const settings = definePluginSettings({
     },
     removeChannelSuggestions: {
         type: OptionType.BOOLEAN,
-        description: "Removes the Suggested channels category from the server sidebar",
-        restartNeeded: true,
+        description: "Hide suggested channels in Favorites",
+        onChange: updateStyles,
         default: false,
     },
     showAllBadges: {
@@ -214,6 +306,19 @@ const settings = definePluginSettings({
     },
 });
 
+function hideOnboarding(guild: Record<string, any>) {
+    if (!settings.store.noOnboarding || !guild) return;
+    let changed = false;
+    for (const features of [guild.features, guild.properties?.features]) {
+        if (!Array.isArray(features)) continue;
+        const index = features.indexOf("ONBOARDING");
+        if (index < 0) continue;
+        features.splice(index, 1);
+        changed = true;
+    }
+    if (changed) return guild;
+}
+
 definePlugin({
     name: "EquiTweaks",
     description: "A collection of small tweaks and fixes for Discord.",
@@ -236,8 +341,62 @@ definePlugin({
         } : null,
     },
 
+    renderProfileSection: {
+        render({ userId }) {
+            if (!settings.store.showYourOwnActivityButtons || isPluginEnabled("CustomRPC")) return null;
+            if (userId !== UserStore.getCurrentUser()?.id) return null;
+            const buttons = getOwnActivityButtons(userId);
+            ownButtonLookup.clear();
+            if (!buttons.length) return null;
+            for (const btn of buttons) ownButtonLookup.set(btn.id, btn);
+            return {
+                type: "row",
+                wrap: true,
+                gap: 6,
+                children: buttons.map(btn => ({
+                    type: "button",
+                    id: btn.id,
+                    label: btn.label,
+                    action: btn.id,
+                    size: "small",
+                })),
+            };
+        },
+    },
+
+    audioProcessor(data) {
+        if (!settings.store.disableHolidayNotifications || data.type !== equicord.audio.AudioType.DISCORD) return;
+        const classic = getSoundpackToClassic()[data.audio];
+        if (classic) data.audio = classic;
+    },
+
     start() {
+        updateStyles();
+        if (settings.store.gifPickerTyping) {
+            const picker: Equicord.SurfaceProvidedProps = {
+                ref(element) {
+                    stopGifTyping();
+                    if (!element) return;
+                    typingChannel = SelectedChannelStore.getChannelId();
+                    if (!typingChannel) return;
+                    typingTimer = setInterval(sendGifTyping, 8000);
+                    sendGifTyping();
+                },
+            };
+            removeGifPicker = addSurfacePropsProvider("gifPicker", () => picker);
+        }
+        soundpackToClassic = null;
         if (settings.store.accountStandingButton) void fetchStandingMeta().then(cfg => standing = cfg);
+    },
+
+    stop() {
+        removeGifPicker?.();
+        removeGifPicker = undefined;
+        stopGifTyping();
+        removeStyle?.();
+        removeStyle = undefined;
+        soundpackToClassic = null;
+        ownButtonLookup.clear();
     },
 
     onBeforeMessageSend(_channelId, message) {
@@ -247,22 +406,37 @@ definePlugin({
         }
     },
 
+    gateway: {
+        "equicord:channel-select"({ channelId }: { channelId: string; }) {
+            if (typingChannel && channelId !== typingChannel) stopGifTyping();
+        },
+        async "equicord:extension-click"({ owner, slot, action }: Equicord.UiClickEvent) {
+            if (owner !== "EquiTweaks" || slot !== "profile_section" || !action) return;
+            const btn = ownButtonLookup.get(action);
+            if (!btn) return;
+            let url = btn.url;
+            if (!isHttpUrl(url) && btn.metadataPath) {
+                const res = await RestAPI.get<{ button_urls?: string[]; }>({ url: btn.metadataPath }).catch(() => null);
+                const fetched = res?.body?.button_urls?.[btn.index];
+                if (isHttpUrl(fetched)) url = fetched;
+            }
+            if (isHttpUrl(url)) openExternal?.(url);
+            else showToast?.("Could not resolve activity button URL.", "danger");
+        },
+    },
+
     gatewayBefore: {
         READY(data: Record<string, any>) {
             if (!settings.store.noOnboarding || !Array.isArray(data?.guilds)) return;
             let changed = false;
             const meId = data.user?.id;
-            for (const g of data.guilds) {
-                if (g?.properties?.features && Array.isArray(g.properties.features)) {
-                    const idx = g.properties.features.indexOf("ONBOARDING");
-                    if (idx >= 0) {
-                        g.properties.features.splice(idx, 1);
-                        changed = true;
-                    }
-                }
-                if (Array.isArray(g?.members) && meId) {
-                    const self = g.members.find((m: any) => m?.user?.id === meId);
-                    if (self && ((Number(self.flags ?? 0) & 2) === 0)) {
+            for (const [index, guild] of data.guilds.entries()) {
+                if (hideOnboarding(guild)) changed = true;
+                if (!meId) continue;
+                for (const members of [guild?.members, data.merged_members?.[index]]) {
+                    if (!Array.isArray(members)) continue;
+                    const self = members.find(member => (member?.user?.id ?? member?.user_id) === meId);
+                    if (self && !(Number(self.flags) & 2)) {
                         self.flags = Number(self.flags ?? 0) | 2;
                         changed = true;
                     }
@@ -270,18 +444,8 @@ definePlugin({
             }
             if (changed) return data;
         },
-        GUILD_CREATE(data: Record<string, any>) {
-            if (!settings.store.noOnboarding || !data || typeof data !== "object") return;
-            let changed = false;
-            if (Array.isArray(data.features)) {
-                const idx = data.features.indexOf("ONBOARDING");
-                if (idx >= 0) {
-                    data.features.splice(idx, 1);
-                    changed = true;
-                }
-            }
-            if (changed) return data;
-        },
+        GUILD_CREATE: hideOnboarding,
+        GUILD_UPDATE: hideOnboarding,
     },
 
     commands: [
@@ -290,8 +454,21 @@ definePlugin({
             description: "Refresh Slash Commands",
             inputType: ApplicationCommandInputType.BUILT_IN,
             predicate: () => settings.store.refreshSlashCommands,
-            execute(_args, ctx) {
-                sendBotMessage(ctx.channel.id, { content: "Slash Commands refreshed successfully." });
+            async execute(_args, ctx) {
+                try {
+                    const requests = [
+                        RestAPI.get({ url: `/channels/${ctx.channel.id}/application-command-index` }),
+                        RestAPI.get({ url: "/users/@me/application-command-index" }),
+                    ];
+                    if (ctx.guild?.id) {
+                        requests.push(RestAPI.get({ url: `/guilds/${ctx.guild.id}/application-command-index` }));
+                    }
+                    await Promise.all(requests);
+                    sendBotMessage(ctx.channel.id, { content: "Slash Commands refreshed successfully." });
+                } catch (err) {
+                    console.error("[EquiTweaks] Failed to refresh commands:", err);
+                    sendBotMessage(ctx.channel.id, { content: "Failed to refresh commands. Check console for details." });
+                }
             },
         },
     ],

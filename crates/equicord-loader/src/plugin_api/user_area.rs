@@ -70,6 +70,7 @@ static REDRAW_QUEUED: AtomicBool = AtomicBool::new(false);
 static MUSIC_TICKER_WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static MUSIC_ICONS_REGISTERED: OnceLock<()> = OnceLock::new();
+static DEV_BANNER: Mutex<Option<String>> = Mutex::new(None);
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static MUSIC_HOVER_ANIM: Mutex<Option<HoverAnimState>> = Mutex::new(None);
 #[cfg(target_os = "macos")]
@@ -622,6 +623,119 @@ fn refresh_music_playing_flag() {
     }
 }
 
+pub fn set_dev_banner(val: &Value) {
+    let mut guard = DEV_BANNER.lock().unwrap_or_else(|e| e.into_inner());
+    let next = val
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    if *guard == next {
+        return;
+    }
+    *guard = next;
+    drop(guard);
+    request_main_thread_redraw();
+}
+
+#[cfg(test)]
+pub(crate) fn dev_banner_text() -> Option<String> {
+    DEV_BANNER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn active_dev_banner() -> Option<String> {
+    if !settings_model::get_or("plugins.DiscordDevBanner.enabled", false) {
+        return None;
+    }
+    DEV_BANNER.lock().ok().and_then(|g| g.clone())
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn dev_banner_icon(token: &str) -> Option<&'static str> {
+    match token {
+        "{equicordIcon}" => Some(crate::components::artwork::ICON_DEV_EQUICORD),
+        "{discordIcon}" => Some(crate::components::artwork::ICON_DEV_DISCORD),
+        "{devbannerIcon}" => Some(crate::components::artwork::ICON_DEV_BANNER),
+        "{clientIcon}" => Some(crate::components::artwork::ICON_DEV_CLIENT),
+        "{electronIcon}" => Some(crate::components::artwork::ICON_DEV_ELECTRON),
+        "{chromiumIcon}" => Some(crate::components::artwork::ICON_DEV_CHROMIUM),
+        _ => None,
+    }
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn build_dev_banner_div(g: &Gpui, text: &str, tuck_under_panel: bool) -> Div {
+    let zoom = crate::components::gpui::zoom();
+    let top_radius = u64::from((8.0 * zoom).to_bits()) << 32;
+    let banner_bg = [0.96, 0.16, 0.21, 1.0];
+    let mut banner = g.style(g.flex_col(g.flex(g.div())), |style| {
+        style.width(1.0);
+        style.px::<1>(style.layout.padding, 5.0);
+        style.px::<1>(style.layout.padding + 8, 10.0);
+        style.px::<1>(style.layout.padding + 16, 5.0);
+        style.px::<1>(style.layout.padding + 24, 10.0);
+        style.px::<2>(style.layout.gap, 2.0);
+        style.put(style.layout.align_items, 4u8);
+        style.put(style.layout.justify_content, 4u8);
+        style.put(style.layout.corner_radii, [top_radius, top_radius, 0, 0]);
+        style.put(style.layout.overflow, [0u8; 2]);
+        style.background(banner_bg);
+    });
+    if tuck_under_panel {
+        // Extend behind the top rounded corners of the native panel card underneath so no dark
+        // corner notch shows between the flat bottom of the banner and the card's top radius.
+        let skirt = g.style(g.div(), |style| {
+            style.put(style.layout.position, 1u8); // Absolute
+            style.put(style.layout.inset, (u64::from(1.0f32.to_bits()) << 32) | 2); // top: 100%
+            style.px::<1>(style.layout.inset + 24, 0.0); // left: 0
+            style.px::<1>(style.layout.inset + 8, 0.0); // right: 0
+            style.px::<1>(style.layout.size + 8, 10.0); // height: 10px
+            style.background(banner_bg);
+        });
+        banner = g.child(banner, skirt);
+    }
+    for line in text.lines() {
+        let mut row = g.style(g.flex(g.div()), |style| {
+            style.px::<2>(style.layout.gap, 5.0);
+            style.put(style.layout.align_items, 4u8);
+            style.put(style.layout.justify_content, 4u8);
+        });
+        let mut rest = line;
+        while !rest.is_empty() {
+            let next_token = [
+                "{equicordIcon}",
+                "{discordIcon}",
+                "{devbannerIcon}",
+                "{clientIcon}",
+                "{electronIcon}",
+                "{chromiumIcon}",
+            ]
+            .into_iter()
+            .filter_map(|token| rest.find(token).map(|at| (at, token)))
+            .min_by_key(|&(at, _)| at);
+            let (before, token) = match next_token {
+                Some((at, token)) => (&rest[..at], Some(token)),
+                None => (rest, None),
+            };
+            let trimmed = before.trim();
+            if !trimmed.is_empty() {
+                row = g.child(row, g.text(trimmed, 12.0, 600.0, [0.0, 0.0, 0.95, 1.0]));
+            }
+            let Some(token) = token else { break };
+            if let Some(asset) = dev_banner_icon(token) {
+                row = g.child(
+                    row,
+                    g.hover_icon(asset, 14.0, [0.0, 0.0, 0.95, 1.0], [0.0, 0.0, 1.0, 1.0]),
+                );
+            }
+            rest = &rest[before.len() + token.len()..];
+        }
+        banner = g.child(banner, row);
+    }
+    banner
+}
+
 pub fn set_music_lyrics(val: &Value) {
     let mut guard = LYRICS_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if val.is_null() {
@@ -937,6 +1051,18 @@ fn on_music_seek(pct: f32, app: *mut c_void) {
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn on_music_action_with_app(action: &'static str, app: *mut c_void) {
+    if action == "music:info" {
+        if let Some((track, true, _)) = active_music_track() {
+            crate::bridge::dispatch_event(
+                "equicord:music-info",
+                json!({
+                    "service": track.service, "title": track.title, "artist": track.artist,
+                    "album": track.album, "link": track.link, "cover": track.artwork_asset
+                }),
+            );
+        }
+        return;
+    }
     let is_spotify = SPOTIFY_STATE
         .lock()
         .ok()
@@ -1146,7 +1272,53 @@ fn active_music_track() -> Option<ActiveTrack> {
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-fn build_music_player_div(g: &Gpui, track: MusicPlayerState, show_player: bool, show_lyrics: bool) -> Div {
+fn build_panels_overlay(g: &Gpui, banner: Option<&str>, music: Option<ActiveTrack>, tuck_behind_host: bool) -> Div {
+    // Float flush directly above `user-panels-host` (`bottom: 100%`, same left/right width as
+    // Phoenix's panels dock underneath), with DiscordDevBanner at the very top above any music
+    // player card and native voice/quest/account panels.
+    let mut wrapper = g.style(g.flex_col(g.flex(g.div())), |style| {
+        style.put(style.layout.position, 1u8); // Absolute
+        style.put(style.layout.inset + 16, (u64::from(1.0f32.to_bits()) << 32) | 2); // bottom: 100%
+        style.px::<1>(style.layout.inset + 24, 0.0); // left: 0
+        style.px::<1>(style.layout.inset + 8, 0.0); // right: 0
+        style.width(1.0);
+        style.put(style.layout.overflow, [0u8; 2]);
+        style.flex_shrink(0.0);
+    });
+    wrapper = g.block_mouse(wrapper);
+    let capped = banner.is_some();
+    let tuck_banner = tuck_behind_host && music.is_none() && !volume_panel_visible();
+    if let Some(text) = banner {
+        wrapper = g.child(wrapper, build_dev_banner_div(g, text, tuck_banner));
+    }
+    if let Some((track, show_player, show_lyrics)) = music {
+        wrapper = g.child(
+            wrapper,
+            build_music_player_content(g, track, show_player, show_lyrics, capped),
+        );
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if volume_panel_visible() {
+        wrapper = g.child(wrapper, crate::patches::vc_panel_settings::render(g));
+    }
+    wrapper
+}
+
+fn volume_panel_visible() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    return crate::patches::vc_panel_settings::visible();
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    false
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn build_music_player_content(
+    g: &Gpui,
+    track: MusicPlayerState,
+    show_player: bool,
+    show_lyrics: bool,
+    capped_above: bool,
+) -> Div {
     let is_tidal = track.service == "Tidal";
 
     let lyrics_above = settings_model::value("plugins.MusicControls.lyricsPosition")
@@ -1196,18 +1368,11 @@ fn build_music_player_div(g: &Gpui, track: MusicPlayerState, show_player: bool, 
         None
     };
 
-    // Float flush directly above `UserPanels` (`bottom: 100%`, same exact left/right width as
-    // Phoenix's `justjxke` account bar underneath).
     let mut wrapper = g.style(g.flex_col(g.flex(g.div())), |style| {
-        style.put(style.layout.position, 1u8); // Absolute
-        style.put(style.layout.inset + 16, (u64::from(1.0f32.to_bits()) << 32) | 2); // bottom: 100%
-        style.px::<1>(style.layout.inset + 24, 0.0); // left: 0
-        style.px::<1>(style.layout.inset + 8, 0.0); // right: 0
         style.width(1.0);
         style.px::<2>(style.layout.gap, 4.0);
         style.flex_shrink(0.0);
     });
-    wrapper = g.block_mouse(wrapper);
 
     if lyrics_above && let Some(line) = &lyric_line {
         wrapper = g.child(wrapper, render_lyrics_strip(g, line));
@@ -1234,16 +1399,13 @@ fn build_music_player_div(g: &Gpui, track: MusicPlayerState, show_player: bool, 
             style.px::<1>(style.layout.padding + 16, 8.0); // bottom
             style.px::<1>(style.layout.padding + 24, 12.0); // left
             style.px::<2>(style.layout.gap, 8.0);
-            // Rounded top corners (10px), flush bottom edge (0px) sitting directly on account bar.
-            style.put(
-                style.layout.corner_radii,
-                [
-                    u64::from((10.0 * crate::components::gpui::zoom()).to_bits()) << 32,
-                    u64::from((10.0 * crate::components::gpui::zoom()).to_bits()) << 32,
-                    0u64,
-                    0u64,
-                ],
-            );
+            // Rounded top corners (10px) unless capped flush by DiscordDevBanner directly above.
+            let top_radius = if capped_above && !(lyrics_above && lyric_line.is_some()) {
+                0u64
+            } else {
+                u64::from((10.0 * crate::components::gpui::zoom()).to_bits()) << 32
+            };
+            style.put(style.layout.corner_radii, [top_radius, top_radius, 0u64, 0u64]);
             style.background([0.0, 0.0, 0.02, 1.0]);
             style.border();
         });
@@ -1308,6 +1470,7 @@ fn build_music_player_div(g: &Gpui, track: MusicPlayerState, show_player: bool, 
             style.px::<2>(style.layout.gap, 10.0);
             style.put(style.layout.align_items, 4u8); // Center
         });
+        let top_row = g.attach_right_click(top_row, "music:info", on_music_action_with_app);
         card = g.child(card, g.child(g.child(top_row, art_slot), info));
 
         // Row 2: Scrubber Progress Bar + Timestamps (`00:10` .. `02:16`)
@@ -1471,11 +1634,19 @@ fn on_user_area_right_click(arg: &'static str, _app: *mut c_void) {
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub fn attach_user_panels_overlays(orig_any: [u64; 4], app: *mut c_void) {
-    let Some((track, show_player, show_lyrics)) = pending_overlays(app) else {
+    if !app.is_null() {
+        LAST_USER_PANELS_APP.store(app as usize, Ordering::Release);
+    }
+    if !gpui::is_ready() {
         return;
-    };
+    }
+    let music = active_music_track();
+    let banner = active_dev_banner();
+    if music.is_none() && banner.is_none() && !volume_panel_visible() {
+        return;
+    }
     let g = Gpui;
-    let _ = g.append_to_any_div(orig_any, || build_music_player_div(&g, track, show_player, show_lyrics));
+    let _ = g.append_to_any_div(orig_any, || build_panels_overlay(&g, banner.as_deref(), music, false));
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -1974,15 +2145,24 @@ extern "C-unwind" fn panels_child_detour(out: *mut Div, host: *mut Div, child: u
 
 #[cfg(target_arch = "x86_64")]
 fn attach_overlays(out: *mut Div) {
-    let Some((track, show_player, show_lyrics)) = pending_overlays(core::ptr::null_mut()) else {
+    let music = pending_overlays(core::ptr::null_mut());
+    let banner = active_dev_banner();
+    if music.is_none() && banner.is_none() && !volume_panel_visible() {
         return;
-    };
+    }
     let g = Gpui;
     Gpui::enter_render_guard();
     // SAFETY: the original wrote the Div to `out`, and it moves out of `out` and back into it.
     let mut host = unsafe { out.read_unaligned() };
+    let tuck_behind = gpui::surface_layers::user_panel_children_ready();
     host = g.style(host, |style| style.put(style.layout.overflow, [0u8; 2]));
-    host = g.child(host, build_music_player_div(&g, track, show_player, show_lyrics));
+    host = g.child(host, build_panels_overlay(&g, banner.as_deref(), music, tuck_behind));
+    if tuck_behind {
+        // Paint the overlay before the native panel cards so the banner's bottom skirt fills the
+        // rounded corner notches behind the top card without painting over it.
+        // SAFETY: `host` is the live user-panels-host Div we just appended the overlay to.
+        unsafe { gpui::surface_layers::move_last_user_panel_child_first(&mut host) };
+    }
     // SAFETY: as above.
     unsafe { out.write_unaligned(host) };
     Gpui::leave_render_guard();
@@ -2226,7 +2406,13 @@ mod tests {
                     }
                     (target, 8)
                 }
-                Site::LastChild(target, render, _) => {
+                Site::LastChild(target, render, call) => {
+                    assert!(
+                        image
+                            .branches_of(render, Callees::DIRECT_AND_SLOT_CALLS)
+                            .contains(&(call, target)),
+                        "{variable}"
+                    );
                     assert!(render_window(&image, render).is_ok(), "{variable}");
                     let inline = locate_inline(&image).unwrap();
                     assert_eq!(

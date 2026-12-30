@@ -1,15 +1,58 @@
 import { addKeyListener, type KeyboardEvent, removeKeyListener } from "@api/Keyboard";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, migrateSettingFromStorage } from "@api/Settings";
-import { PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import { GuildStore, PermissionStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { addSurfacePropsProvider } from "@api/SurfaceClasses";
 import { copyToClipboard } from "@utils/clipboard";
 import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
 import { insertTextIntoChatInputBox } from "@utils/discord";
-import { openExternal, showToast } from "@utils/native";
+import { openChannel, openExternal, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const MAX_ADDITIONAL_REACT_EMOJIS = 8;
+const QUICK_REACTIONS = ["👍", "👎", "❤️", "😂", "💀", "🔥", "🎉", "👀"];
+const searches = { primary: "", extra: "" };
+
+function reactionPicker(value: string, extra: boolean): Equicord.UiNode {
+    const selected = value.split(/[,\n]/).map(emoji => emoji.trim()).filter(Boolean);
+    const id = extra ? "mca-extra" : "mca-emoji";
+    const search = extra ? searches.extra : searches.primary;
+    const query = search.trim().replace(/^:|:$/g, "").toLowerCase();
+    const choices = new Map<string, string>();
+    for (const emoji of query ? equicord.native.searchEmoji?.(query) ?? [] : QUICK_REACTIONS) choices.set(emoji, emoji);
+    if (query) {
+        for (const guild of GuildStore.getGuilds()) {
+            for (const emoji of guild.emojis ?? []) {
+                if (!emoji.id || !emoji.name?.toLowerCase().includes(query) || emoji.available === false) continue;
+                choices.set(`${emoji.name}:${emoji.id}`, `:${emoji.name}: (${guild.name})`);
+                if (choices.size >= 20) break;
+            }
+            if (choices.size >= 20) break;
+        }
+    }
+    return {
+        type: "stack",
+        gap: 6,
+        children: [
+            {
+                type: "row",
+                gap: 4,
+                wrap: true,
+                children: [...choices].map(([emoji, label], index) => ({
+                    type: "button",
+                    id: id + index,
+                    label,
+                    size: "small",
+                    variant: selected.includes(emoji) ? "primary" : "secondary",
+                    disabled: extra && !selected.includes(emoji) && selected.length >= MAX_ADDITIONAL_REACT_EMOJIS,
+                    action: "pick:" + emoji,
+                })),
+            },
+            { type: "input", id, value, multiline: extra, placeholder: "💀 or name:id", action: extra ? "set-extra" : "set-emoji" },
+            { type: "input", id: id + "-search", value: search, placeholder: "Search emoji", action: "search" },
+        ],
+    };
+}
 
 const ACTIONS = [
     { label: "None", value: "NONE" },
@@ -125,16 +168,14 @@ const settings = definePluginSettings({
         default: "💀" as string,
         description: "Emoji to use for react actions.",
         render(): Equicord.UiNode {
-            return {
-                type: "input",
-                id: "mca-emoji",
-                value: settings.store.reactEmoji,
-                placeholder: "💀 or name:id",
-                action: "set-emoji",
-            };
+            return reactionPicker(settings.store.reactEmoji, false);
         },
         onAction(action: string, value?: string) {
-            if (action === "set-emoji" && typeof value === "string") {
+            if (action === "search") {
+                searches.primary = value ?? "";
+            } else if (action.startsWith("pick:")) {
+                settings.store.reactEmoji = action.slice(5);
+            } else if (action === "set-emoji" && typeof value === "string") {
                 settings.store.reactEmoji = value.trim() || "💀";
             }
         },
@@ -150,17 +191,17 @@ const settings = definePluginSettings({
         description: `Additional emojis to add when using React action (comma/newline separated, max ${MAX_ADDITIONAL_REACT_EMOJIS})`,
         render(): Equicord.UiNode | null {
             if (!settings.store.addAdditionalReacts) return null;
-            return {
-                type: "input",
-                id: "mca-extra",
-                value: settings.store.additionalReactEmojis,
-                multiline: true,
-                placeholder: `comma/newline separated, max ${MAX_ADDITIONAL_REACT_EMOJIS}`,
-                action: "set-extra",
-            };
+            return reactionPicker(settings.store.additionalReactEmojis, true);
         },
         onAction(action: string, value?: string) {
-            if (action === "set-extra" && typeof value === "string") {
+            if (action === "search") {
+                searches.extra = value ?? "";
+            } else if (action.startsWith("pick:")) {
+                const emoji = action.slice(5);
+                const selected = new Set(settings.store.additionalReactEmojis.split(/[,\n]/).map(e => e.trim()).filter(Boolean));
+                if (!selected.delete(emoji) && selected.size < MAX_ADDITIONAL_REACT_EMOJIS) selected.add(emoji);
+                settings.store.additionalReactEmojis = [...selected].join(", ");
+            } else if (action === "set-extra" && typeof value === "string") {
                 settings.store.additionalReactEmojis = value;
             }
         },
@@ -208,14 +249,16 @@ const settings = definePluginSettings({
     },
 });
 
-let held = "";
+const held = new Set<string>();
 let down = 0;
-let pending: number | undefined;
+let pendingSingle: number | undefined;
+let pendingDouble: number | undefined;
 let removeMouse: (() => void) | undefined;
 
 function trackKey(event: KeyboardEvent) {
     if (event.key !== "Backspace" && event.key !== "Delete") return;
-    held = event.type === "keydown" ? event.key.toUpperCase() : "";
+    if (event.type === "keydown") held.add(event.key.toUpperCase());
+    else held.delete(event.key.toUpperCase());
 }
 
 definePlugin({
@@ -232,6 +275,14 @@ definePlugin({
         removeMouse = addSurfacePropsProvider("base", () => ({
             onMouseDownCapture() {
                 down = Date.now();
+                if (pendingSingle !== undefined) {
+                    clearTimeout(pendingSingle);
+                    pendingSingle = undefined;
+                }
+            },
+            onBlurCapture() {
+                held.clear();
+                down = 0;
             },
         }));
     },
@@ -239,9 +290,12 @@ definePlugin({
         removeKeyListener("keydown", trackKey);
         removeKeyListener("keyup", trackKey);
         removeMouse?.();
-        held = "";
+        searches.primary = searches.extra = "";
+        held.clear();
         down = 0;
-        if (pending !== undefined) clearTimeout(pending);
+        if (pendingSingle !== undefined) clearTimeout(pendingSingle);
+        if (pendingDouble !== undefined) clearTimeout(pendingDouble);
+        pendingSingle = pendingDouble = undefined;
     },
     onMessageClick(msg, channel, event) {
         const me = UserStore.getCurrentUser()?.id;
@@ -253,26 +307,39 @@ definePlugin({
         const count = event.detail;
         const duration = down ? Date.now() - down : 0;
         down = 0;
-        if (pending !== undefined) clearTimeout(pending);
-        if (duration > s.selectionHoldTimeout || (count === 2 && duration >= s.doubleClickHoldThreshold)) return;
+        if (pendingSingle !== undefined) {
+            clearTimeout(pendingSingle);
+            pendingSingle = undefined;
+        }
+        if (count >= 2 && pendingDouble !== undefined) {
+            clearTimeout(pendingDouble);
+            pendingDouble = undefined;
+        }
+        if (duration > s.selectionHoldTimeout || (count === 2 && duration >= s.doubleClickHoldThreshold)) {
+            held.clear();
+            return;
+        }
         if (count < 1 || count > 3 || (count === 3 && !s.deferDoubleClickForTriple)) return;
         const single = own ? s.singleClickAction : s.singleClickOthersAction;
         const double = own ? s.doubleClickAction : s.doubleClickOthersAction;
         const action = count === 1 ? single : count === 2 ? double : s.tripleClickAction;
         const modifier = count === 1 ? (own ? s.singleClickModifier : s.singleClickOthersModifier)
             : count === 2 ? s.doubleClickModifier : s.tripleClickModifier;
-        const modifiers = [held, event.shiftKey && "SHIFT", event.ctrlKey && "CTRL", event.altKey && "ALT"].filter(Boolean);
-        if (action === "NONE" || (modifier === "NONE" ? modifiers.length : !modifiers.includes(modifier))) return;
-        if (count === 2 && channel.guild_id && !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)) return;
-        if (action === "EDIT" || action === "REPLY" || action === "OPEN_THREAD") return;
+        const modifiers = [...held, event.shiftKey && "SHIFT", event.ctrlKey && "CTRL", event.altKey && "ALT"].filter(Boolean);
+        if (action === "NONE" || (modifier === "NONE" ? count !== 2 && modifiers.length : !modifiers.includes(modifier))) return;
+        if (action === "EDIT" || action === "REPLY") return;
+        const threadId = msg.thread?.id ?? (msg.flags & 32 ? msg.id : undefined);
+        if (action === "OPEN_THREAD" && (!threadId || !openChannel)) return;
         if (action === "DELETE" && !own && !PermissionStore.can(PermissionsBits.MANAGE_MESSAGES, channel)
             && msg.interaction_metadata?.authorizing_integration_owners?.[1] !== me) return;
-        held = "";
+        held.clear();
         event.preventDefault();
         const perform = async () => {
+            if (count === 2 && channel.guild_id && !PermissionStore.can(PermissionsBits.SEND_MESSAGES, channel)) return;
             const path = `/channels/${channel.id}/messages/${msg.id}`;
             const link = `https://discord.com/channels/${channel.guild_id ?? "@me"}/${channel.id}/${msg.id}`;
             if (action === "DELETE") await RestAPI.del(path);
+            else if (action === "OPEN_THREAD") openChannel?.(threadId, channel.guild_id);
             else if (action === "OPEN_TAB") openExternal?.(link);
             else if (action === "QUOTE") {
                 if (msg.flags & 64) return showToast?.("Cannot quote this message type", "danger");
@@ -298,9 +365,13 @@ definePlugin({
                     if (!first) await new Promise<void>(resolve => setTimeout(resolve, 300));
                     const url = path + "/reactions/" + encodeURIComponent(emoji) + "/@me";
                     const reacted = first && msg.reactions?.some((r: any) => r.me && (r.emoji.id ? r.emoji.name + ":" + r.emoji.id : r.emoji.name) === emoji);
-                    if (reacted) await RestAPI.del(url);
-                    else await RestAPI.put(url);
                     first = false;
+                    try {
+                        if (reacted) await RestAPI.del(url);
+                        else await RestAPI.put(url);
+                    } catch (error) {
+                        console.error("MessageClickActions reaction failed", error);
+                    }
                 }
             } else {
                 const [text, notice] = action === "COPY_LINK" ? [link, "Link copied!"]
@@ -310,10 +381,18 @@ definePlugin({
                 if (copyToClipboard?.(text)) showToast?.(notice, "success");
             }
         };
-        const defer = count === 1 ? modifier === "NONE" && double !== "NONE" && s.doubleClickModifier === "NONE"
-            : count === 2 && s.deferDoubleClickForTriple && s.tripleClickAction !== "NONE" && modifier === s.tripleClickModifier;
-        if (defer) pending = setTimeout(() => void perform().catch(() => {}), s.clickTimeout);
-        else void perform().catch(() => {});
+        if (count === 1 && modifier === "NONE" && double !== "NONE" && s.doubleClickModifier === "NONE") {
+            pendingSingle = setTimeout(() => {
+                pendingSingle = undefined;
+                void perform().catch(() => {});
+            }, s.clickTimeout);
+        } else if (count === 2 && s.deferDoubleClickForTriple && s.tripleClickAction !== "NONE"
+            && modifier === s.tripleClickModifier && (modifier !== "NONE" || !modifiers.length)) {
+            pendingDouble = setTimeout(() => {
+                pendingDouble = undefined;
+                void perform().catch(() => {});
+            }, s.clickTimeout);
+        } else void perform().catch(() => {});
     },
 });
 

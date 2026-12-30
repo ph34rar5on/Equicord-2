@@ -167,6 +167,32 @@ pub(super) fn x86_entry(image: &Image, target: usize, arguments: usize) -> Resul
 
 pub(super) const FMOV_S0_1_0: u32 = 0x1e2e_1000;
 
+pub(super) fn caller_functions(image: &Image, func: usize) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for site in image.callers(func) {
+        if let Some(caller) = image.function_start(site)
+            && caller != func
+        {
+            out.insert(caller);
+        }
+    }
+    for slot in image.pointer_refs(func) {
+        for delta in [0usize, 8, 16, 24, 32] {
+            let Some(vtable) = slot.checked_sub(delta) else {
+                continue;
+            };
+            for site in image.lea_refs(vtable) {
+                if let Some(caller) = image.function_start(site)
+                    && caller != func
+                {
+                    out.insert(caller);
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn unique_caller_of(image: &Image, func: usize, label: &str) -> Result<usize, String> {
     let mut callers: Vec<usize> = image
         .call_refs(func)

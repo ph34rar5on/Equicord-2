@@ -6,4 +6,5 @@ definePlugin({
     description: "Adds the ability to change the order of your favorite emotes",
     tags: ["Customisation", "Chat", "Emotes"],
     authors: [EquicordDevs.PWall],
+    requiresRestart: true,
 });

@@ -133,7 +133,7 @@ pub fn has_after(event: &str) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "quickjs"))]
 pub fn registered(event: &str) -> usize {
     ENTRIES
         .read()
@@ -184,7 +184,7 @@ impl Dispatch {
     }
 }
 
-pub const LOCAL_EVENTS: [&str; 10] = [
+pub const LOCAL_EVENTS: [&str; 11] = [
     "MESSAGE_CREATE",
     "MESSAGE_UPDATE",
     "MESSAGE_DELETE",
@@ -195,6 +195,7 @@ pub const LOCAL_EVENTS: [&str; 10] = [
     "PRESENCE_UPDATE",
     "CHANNEL_UPDATE",
     "THREAD_UPDATE",
+    "CALL_UPDATE",
 ];
 pub(crate) const LOCAL_QUEUE: usize = 64;
 

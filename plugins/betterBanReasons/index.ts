@@ -1,5 +1,9 @@
 import { definePluginSettings } from "@api/Settings";
-import { Devs, EquicordDevs } from "@utils/constants";
+import { GuildStore, PermissionStore, UserStore } from "@api/Stores";
+import { copyToClipboard } from "@utils/clipboard";
+import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
+import { openModal } from "@utils/modal";
+import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 interface BanReason {
@@ -124,10 +128,11 @@ const settings = definePluginSettings({
             if (action.startsWith("set-duration:")) {
                 const idx = Number(action.slice(13));
                 if (Number.isInteger(idx) && idx >= 0 && idx < customReasons.length && typeof value === "string") {
+                    if (!DELETE_DURATION_OPTIONS.some(option => option.value === value)) return;
                     const deleteSeconds = value === "default" ? undefined : Number(value);
                     saveReasons(customReasons.map((x, j) => (
                         j === idx
-                            ? (deleteSeconds === undefined || Number.isNaN(deleteSeconds) ? { text: x.text } : { ...x, deleteSeconds })
+                            ? (deleteSeconds === undefined ? { text: x.text } : { ...x, deleteSeconds })
                             : x
                     )));
                 }
@@ -136,31 +141,76 @@ const settings = definePluginSettings({
     },
     isTextInputDefault: {
         type: OptionType.BOOLEAN,
-        description: 'Shows a text input instead of a select menu by default. (Equivalent to clicking the "Other" option)',
+        description: "Start with a custom reason instead of a preset.",
         default: false,
     },
 });
 
-const BAN_ENDPOINT_RE = /\/guilds\/\d+\/bans\/\d+(?:\?|$)/;
+const BAN_ENDPOINT_RE = /^\/guilds\/\d+\/bans\/\d+(?:\?|$)/;
 
 definePlugin({
     name: "BetterBanReasons",
-    description: "Create custom reasons to use in the Discord ban modal, and/or show a text input by default instead of the options.",
+    description: "Copy saved ban reasons from the user menu and set a default message deletion period for each.",
     tags: ["Appearance", "Customisation"],
     authors: [Devs.Inbestigator, EquicordDevs.yonn2222],
     settings,
 
+    contextMenus: {
+        "user-context"(children, { userId, guildId }) {
+            if (!guildId || !userId || userId === UserStore.getCurrentUser()?.id || !copyToClipboard) return;
+            const guild = GuildStore.getGuild(guildId);
+            if (!guild || !PermissionStore.can(PermissionsBits.BAN_MEMBERS, guild)) return;
+            children.push({
+                id: "prepare-ban-reason", label: "Copy Ban Reason",
+                onClick() {
+                    const presets = getStoredReasons().filter(reason => reason.text.trim());
+                    let index = settings.store.isTextInputDefault || !presets.length ? -1 : 0;
+                    let draft = "";
+                    function body(): Equicord.UiNode {
+                        const preset = presets[index];
+                        const duration = DELETE_DURATION_OPTIONS.find(option => option.value === String(preset?.deleteSeconds));
+                        const children: Equicord.UiNode[] = [];
+                        if (presets.length) children.push({
+                            type: "select", id: "reason", action: "select", value: String(index),
+                            options: [
+                                ...presets.map(({ text }, i) => ({ label: text, value: String(i) })),
+                                { label: "Other", value: "-1" },
+                            ],
+                        });
+                        if (!preset) children.push({ type: "input", id: "other", action: "input", value: draft, placeholder: "Reason" });
+                        if (duration) children.push({ type: "text", text: "Message deletion: " + duration.label, color: "muted" });
+                        return { type: "stack", gap: 8, children };
+                    }
+                    const modal = openModal({
+                        title: "Copy Ban Reason", size: "sm", body: body(),
+                        footer: [{ label: "Copy", action: "copy" }],
+                        onAction(action, value) {
+                            if (action === "input") draft = value ?? "";
+                            if (action === "select") {
+                                index = Number(value);
+                                modal.update({ body: body() });
+                            }
+                            if (action !== "copy") return;
+                            const text = (presets[index]?.text ?? draft).trim();
+                            if (!text || !copyToClipboard?.(text)) return;
+                            modal.close();
+                            showToast?.("Paste the reason under Other in the ban dialog.", "success");
+                        },
+                    });
+                },
+            });
+        },
+    },
+
     onBeforeRestRequest(request) {
         if (request.method !== "PUT" || !BAN_ENDPOINT_RE.test(request.url)) return;
         if (!request.body || typeof request.body !== "object") return;
+        if (request.body.delete_message_seconds != null || request.body.delete_message_days != null) return;
         const reasonText = typeof request.body.reason === "string" ? request.body.reason.trim() : "";
         if (!reasonText) return;
-        const matched = getStoredReasons().find(r => r.text.trim() === reasonText);
-        if (
-            matched?.deleteSeconds !== undefined
-            && (request.body.delete_message_seconds == null || request.body.delete_message_seconds === 0)
-        ) {
-            request.body.delete_message_seconds = matched.deleteSeconds;
+        const seconds = getStoredReasons().find(r => r.text.trim() === reasonText)?.deleteSeconds;
+        if (typeof seconds === "number" && DELETE_DURATION_OPTIONS.some(option => option.value === String(seconds))) {
+            request.body.delete_message_seconds = seconds;
         }
     },
 });

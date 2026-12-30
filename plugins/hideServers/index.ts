@@ -1,12 +1,11 @@
-import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { addContextMenuItem, findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { addServerListElement, updateServerListElement } from "@api/ServerList";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
-import { GuildStore } from "@api/Stores";
-import { getLegacyUserSetting } from "@api/UserSettings";
+import { ChannelStore, GuildStore, SelectedChannelStore } from "@api/Stores";
+import { getLegacyUserSetting, getUserSettingLazy } from "@api/UserSettings";
 import { EquicordDevs } from "@utils/constants";
 import { openModal } from "@utils/modal";
-import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const STORAGE_KEY = "hiddenGuildIds";
@@ -19,9 +18,11 @@ interface GuildFolder {
 }
 
 let active = false;
+let selectedGuild: string | null | undefined;
 let modal: Equicord.CustomModalHandle | undefined;
 let removeIndicator: (() => void) | null = null;
-const knownGuildNames = new Map<string, string>();
+let removeFolderItem: (() => void) | undefined;
+const hiddenTiles = new Map<string, () => void>();
 
 function loadHidden(): string[] {
     const raw = Storage.get<unknown>(STORAGE_KEY, []);
@@ -29,17 +30,22 @@ function loadHidden(): string[] {
 }
 
 function getGuildFolders(): GuildFolder[] {
-    const raw = getLegacyUserSetting<unknown>("guild_folders", []);
+    const proto = getUserSettingLazy<unknown[]>("guildFolders", "folders").getSetting();
+    const raw = proto?.length ? proto : getLegacyUserSetting<unknown>("guild_folders", []);
     if (!Array.isArray(raw)) return [];
     const out: GuildFolder[] = [];
     for (const f of raw) {
         if (!f || typeof f !== "object") continue;
-        const id = f.id != null ? String(f.id) : "";
-        const guildIds = Array.isArray(f.guild_ids) ? f.guild_ids.map(String).filter(Boolean) : [];
-        if (id && guildIds.length) {
+        const rawId = f.id?.value ?? f.id;
+        if (!/^-?\d+$/.test(String(rawId))) continue;
+        const id = BigInt.asUintN(64, BigInt(rawId)).toString();
+        const ids = f.guildIds ?? f.guild_ids;
+        const guildIds = Array.isArray(ids) ? ids.map(String).filter(Boolean) : [];
+        const name = f.name?.value ?? f.name;
+        if (id !== "0" && guildIds.length) {
             out.push({
                 id,
-                name: typeof f.name === "string" && f.name.trim() ? f.name.trim() : `Folder ${id}`,
+                name: typeof name === "string" && name.trim() ? name.trim() : `Folder ${id}`,
                 guildIds,
             });
         }
@@ -55,19 +61,27 @@ function hiddenGuildOnlyIds(hidden: string[]): string[] {
     return hidden.filter(id => !id.startsWith("folder-"));
 }
 
-function indicatorMeta() {
-    const hiddenGuilds = hiddenGuildOnlyIds(loadHidden());
-    return {
+function updateServerList() {
+    if (!active) return;
+    const hidden = new Set(hiddenGuildOnlyIds(loadHidden()));
+    const badge = hidden.size;
+    if (selectedGuild) hidden.delete(selectedGuild);
+    for (const [id, remove] of hiddenTiles) {
+        if (hidden.has(id)) continue;
+        remove();
+        hiddenTiles.delete(id);
+    }
+    for (const id of hidden) {
+        if (!hiddenTiles.has(id)) {
+            hiddenTiles.set(id, addServerListElement("hide-server-" + id, { position: "guild", hideGuild: true }, id));
+        }
+    }
+    const meta = {
         icon: "icons/EyeSlash.svg",
         tooltip: "Hidden Servers",
         position: "below" as const,
-        badge: hiddenGuilds.length,
+        badge,
     };
-}
-
-function updateIndicator() {
-    if (!active) return;
-    const meta = indicatorMeta();
     if (settings.store.showIndicator && meta.badge) {
         if (!removeIndicator) {
             removeIndicator = addServerListElement(INDICATOR_ID, {
@@ -95,7 +109,7 @@ function updateIndicator() {
 
 function saveHidden(ids: string[]): void {
     Storage.set(STORAGE_KEY, [...new Set(ids)]);
-    updateIndicator();
+    updateServerList();
     modal?.update({ body: hiddenServersMenu() });
 }
 
@@ -108,12 +122,10 @@ function restoreGuild(guildId: string): void {
 
 function toggleGuildHidden(guildId: string) {
     const hidden = loadHidden();
-    const name = knownGuildNames.get(guildId) || GuildStore.getGuild(guildId)?.name || guildId;
     if (hidden.includes(guildId)) {
         restoreGuild(guildId);
     } else {
         saveHidden([...hidden, guildId]);
-        showToast?.(`Hid server ${name}. Takes effect on next READY/session refresh.`, "info");
     }
 }
 
@@ -128,7 +140,6 @@ function toggleFolderHidden(folder: GuildFolder) {
         hidden.add(`folder-${folder.id}`);
         for (const gid of folder.guildIds) hidden.add(gid);
         saveHidden([...hidden]);
-        showToast?.(`Hid folder ${folder.name} (${folder.guildIds.length} servers). Takes effect on next READY/session refresh.`, "info");
     }
 }
 
@@ -147,7 +158,7 @@ function hiddenServersMenu(): Equicord.UiNode {
             ],
         }];
         for (const id of ids) {
-            const name = knownGuildNames.get(id) || GuildStore.getGuild(id)?.name || id;
+            const name = GuildStore.getGuild(id)?.name || id;
             rows.push({
                 type: "row", gap: 8, justify: "between",
                 children: [
@@ -184,7 +195,7 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         description: "Show menu to unhide servers at the bottom of the list",
         default: true,
-        onChange: updateIndicator,
+        onChange: updateServerList,
     },
     guildsList: {
         type: OptionType.COMPONENT,
@@ -228,53 +239,50 @@ definePlugin({
 
     contextMenus: {
         "guild-header-popout": Patch,
-        "guild-context": (children, context) => {
-            Patch(children, context);
-            const folder = context.guildId ? getFolderForGuild(context.guildId) : undefined;
-            if (!folder) return;
-            const hidden = loadHidden();
-            children.push({
-                id: "vc-hide-folder",
-                label: folder.guildIds.every(id => hidden.includes(id)) ? "Unhide Folder" : "Hide Folder",
-                onClick: () => toggleFolderHidden(folder),
-            });
+        "guild-context": Patch,
+    },
+
+    gateway: {
+        "equicord:channel-select"({ guildId }) {
+            if (guildId === selectedGuild) return;
+            selectedGuild = guildId;
+            updateServerList();
         },
     },
 
     start() {
+        const channelId = SelectedChannelStore.getChannelId();
+        selectedGuild = channelId ? ChannelStore.getChannel(channelId)?.guild_id : null;
         active = true;
-        for (const g of GuildStore.getGuilds()) {
-            if (typeof g?.id === "string" && typeof g?.name === "string") {
-                knownGuildNames.set(g.id, g.name);
-            }
-        }
-        updateIndicator();
+        removeFolderItem = addContextMenuItem("folder-context", {
+            id: "vc-hide-folder",
+            label: "Hide Folder",
+            render({ folderId }) {
+                const folder = getGuildFolders().find(f => f.id === folderId);
+                if (!folder) return null;
+                const hidden = new Set(loadHidden());
+                return {
+                    label: folder.guildIds.every(id => hidden.has(id)) ? "Unhide Folder" : "Hide Folder",
+                    onClick(event) {
+                        if (!active || event.folderId !== folderId) return;
+                        const current = getGuildFolders().find(f => f.id === folderId);
+                        if (current) toggleFolderHidden(current);
+                    },
+                };
+            },
+        });
+        updateServerList();
     },
 
     stop() {
         active = false;
+        removeFolderItem?.();
+        removeFolderItem = undefined;
         removeIndicator?.();
         removeIndicator = null;
-        knownGuildNames.clear();
+        for (const remove of hiddenTiles.values()) remove();
+        hiddenTiles.clear();
         modal?.close();
         modal = undefined;
-    },
-
-    gatewayBefore: {
-        READY(data: Record<string, any>) {
-            if (!Array.isArray(data?.guilds)) return;
-            for (const g of data.guilds) {
-                if (typeof g?.id === "string" && typeof g?.name === "string") knownGuildNames.set(g.id, g.name);
-            }
-            const hidden = new Set(loadHidden());
-            if (hidden.size === 0) return;
-            const before = data.guilds.length;
-            data.guilds = data.guilds.filter((g: any) => !hidden.has(String(g?.id ?? "")));
-            if (data.guilds.length !== before) return data;
-        },
-        GUILD_CREATE(g: Record<string, any>) {
-            if (typeof g?.id === "string" && typeof g?.name === "string") knownGuildNames.set(g.id, g.name);
-            if (typeof g?.id === "string" && loadHidden().includes(g.id)) return false;
-        },
     },
 });

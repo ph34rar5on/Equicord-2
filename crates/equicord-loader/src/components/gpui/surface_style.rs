@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
-use cssparser::{ParseError, Parser, ParserInput, Token};
+use cssparser::{ParseError, Parser, Token};
 use serde_json::Value as Json;
 
+use super::locate::NativeBackground;
 use super::surface_style_layout::ComputedFields;
 
 pub(super) const SIZES: [&str; 7] = [
@@ -180,13 +181,14 @@ pub(super) fn field(name: &str, fields: &ComputedFields) -> Option<usize> {
         "opacity" => return Some(fields.opacity),
         "font-size" => return fields.font_size,
         "font-weight" => return fields.font_weight,
+        "visibility" => return fields.visibility,
         "display" => return fields.display,
         "position" => return fields.position,
         "flex-wrap" => return fields.flex_wrap,
         "flex-direction" => return fields.flex_direction,
         "align-self" => return fields.align_self,
         "color" => return fields.foreground,
-        "background" => return Some(fields.background),
+        "background" => return fields.background,
         "border-color" => return Some(fields.border_color),
         "box-shadow" => return fields.box_shadow.map(|shadows| shadows.offset),
         _ => {}
@@ -220,6 +222,7 @@ pub(super) fn enum_values(name: &str) -> &'static [(u8, &'static str)] {
         (8, "space-around"),
     ];
     match name {
+        "visibility" => &[(0, "visible"), (1, "hidden")],
         "display" => &[(0, "block"), (1, "flex"), (2, "grid"), (3, "none")],
         "position" => &[(0, "relative"), (1, "absolute")],
         "background-size" | "object-fit" => &[(1, "contain"), (2, "cover")],
@@ -247,8 +250,7 @@ pub(super) fn parse(name: &str, text: &str) -> Option<Value> {
             .map(Value::GridTemplate);
     }
     if matches!(name, "content" | "font-family") && text.starts_with(['"', '\'']) {
-        let mut input = ParserInput::new(text);
-        let mut parser = Parser::new(&mut input);
+        let mut parser = Parser::new(text);
         let value = parser.expect_string_cloned().ok()?;
         parser.expect_exhausted().ok()?;
         return Some(Value::Text(value.as_ref().into()));
@@ -373,8 +375,7 @@ fn picture(text: &str) -> Option<Option<std::sync::Arc<Picture>>> {
     if text.eq_ignore_ascii_case("none") {
         return Some(None);
     }
-    let mut input = ParserInput::new(text);
-    let mut layers = Parser::new(&mut input);
+    let mut layers = Parser::new(text);
     let mut tint = None;
     loop {
         let url = match layers.next().ok()?.clone() {
@@ -417,8 +418,7 @@ fn shadows(text: &str) -> Option<Vec<Shadow>> {
     if text.eq_ignore_ascii_case("none") {
         return Some(Vec::new());
     }
-    let mut input = ParserInput::new(text);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(text);
     let parsed: Result<_, ParseError<()>> = parser.parse_comma_separated(|layer| {
         let (mut lengths, mut color, mut inset) = (Vec::new(), None, false);
         while !layer.is_exhausted() {
@@ -436,7 +436,7 @@ fn shadows(text: &str) -> Option<Vec<Shadow>> {
                     }
                     color = Some(layer.slice_from(start).trim());
                 }
-                _ => return Err(layer.new_custom_error(())),
+                _ => return Err(ParseError::custom(())),
             }
         }
         let color = match color {
@@ -445,7 +445,7 @@ fn shadows(text: &str) -> Option<Vec<Shadow>> {
             Some(text) if text.eq_ignore_ascii_case("transparent") => Some([0.0; 4]),
             Some(text) => Some(
                 crate::api::styles::parse_css_color(text)
-                    .ok_or_else(|| layer.new_custom_error(()))?
+                    .ok_or_else(|| ParseError::custom(()))?
                     .0,
             ),
         };
@@ -453,10 +453,10 @@ fn shadows(text: &str) -> Option<Vec<Shadow>> {
             [x, y] => (x, y, 0.0, 0.0),
             [x, y, blur] => (x, y, blur, 0.0),
             [x, y, blur, spread] => (x, y, blur, spread),
-            _ => return Err(layer.new_custom_error(())),
+            _ => return Err(ParseError::custom(())),
         };
         if blur < 0.0 || ![x, y, blur, spread].iter().all(|value| value.is_finite()) {
-            return Err(layer.new_custom_error(()));
+            return Err(ParseError::custom(()));
         }
         Ok(Shadow {
             color,
@@ -571,7 +571,7 @@ use super::surface_transform::translation;
 
 pub(super) unsafe fn solid_background(out: *const u8, fields: &ComputedFields) -> Option<[f32; 4]> {
     // SAFETY: the caller supplies a computed Style initialized by the native resolver.
-    let background = unsafe { out.add(fields.background) };
+    let background = unsafe { out.add(fields.background?) };
     if unsafe { background.cast::<[u32; 2]>().read_unaligned() } != [0, 0] {
         return None;
     }
@@ -596,9 +596,8 @@ pub(super) unsafe fn apply(out: *mut u8, fields: &ComputedFields, name: &str, va
             Value::Number(value) => slot.cast::<f32>().write_unaligned(value),
             Value::Enum(value) => slot.write(value),
             Value::Color(color) if name == "background" => {
-                // Match GPUI's solid background builder, including a previously absent fill.
-                slot.cast::<u64>().write_unaligned(0);
-                slot.add(8).cast::<[f32; 4]>().write_unaligned(color);
+                slot.cast::<NativeBackground>()
+                    .write_unaligned(NativeBackground::solid(color));
             }
             Value::ZIndex(_)
             | Value::Fixed
@@ -725,6 +724,9 @@ fn surface_style_serializes_supported_native_inputs() {
     assert_eq!(parse("border-top-left-radius", "25%"), None);
     assert_eq!(parse("flex-grow", "2"), Some(Value::Number(2.0)));
     assert_eq!(parse("flex-grow", "2px"), None);
+    assert_eq!(parse("visibility", "hidden"), Some(Value::Enum(1)));
+    assert_eq!(parse("visibility", "visible"), Some(Value::Enum(0)));
+    assert_eq!(parse("visibility", "collapse"), None);
     assert_eq!(parse("display", "grid"), Some(Value::Enum(2)));
     assert_eq!(parse("line-height", "1.5"), None);
     assert_eq!(parse("flex-direction", "column"), Some(Value::Enum(1)));
@@ -826,6 +828,54 @@ fn surface_style_reads_box_shadow_layers() {
     assert_eq!(size_of::<NativeShadow>(), 0x24);
 }
 
+#[cfg(test)]
+fn test_fields() -> ComputedFields {
+    ComputedFields {
+        foreground: Some(0x40),
+        background: None,
+        border_color: 0,
+        opacity: 0,
+        font_size: None,
+        font_weight: None,
+        display: None,
+        visibility: None,
+        position: None,
+        sizes: [None; 7],
+        inset: [None; 4],
+        margin: [None; 4],
+        flex_direction: None,
+        align_self: None,
+        padding: [None; 4],
+        gap: [None; 2],
+        borders: [None; 4],
+        radii: [None; 4],
+        flex_factors: [None; 2],
+        flex_wrap: None,
+        overflow: [None; 2],
+        alignment: [None; 2],
+        box_shadow: None,
+    }
+}
+
+#[test]
+fn surface_style_replaces_the_entire_solid_background() {
+    let mut fields = test_fields();
+    let mut bytes = [0xa5u8; 74];
+    let color = [0.7, 0.2, 0.4, 0.5];
+    // SAFETY: the mock style holds a full, deliberately unaligned background and two guard bytes.
+    unsafe {
+        apply(bytes.as_mut_ptr(), &fields, "background", Value::Color(color));
+        assert_eq!(bytes, [0xa5; 74]);
+        assert_eq!(solid_background(bytes.as_ptr(), &fields), None);
+        fields.background = Some(1);
+        apply(bytes.as_mut_ptr(), &fields, "background", Value::Color(color));
+        assert_eq!(solid_background(bytes.as_ptr(), &fields), Some(color));
+    }
+    assert_eq!(bytes[0], 0xa5);
+    assert_eq!(bytes[73], 0xa5);
+    assert_eq!(bytes[25..73], [0; 48]);
+}
+
 #[test]
 fn surface_style_replaces_the_native_box_shadow_vector() {
     use std::alloc::{Layout, alloc, dealloc};
@@ -845,30 +895,7 @@ fn surface_style_replaces_the_native_box_shadow_vector() {
             }
         }
     }
-    let mut fields = super::surface_style_layout::ComputedFields {
-        foreground: Some(0x40),
-        background: 0,
-        border_color: 0,
-        opacity: 0,
-        font_size: None,
-        font_weight: None,
-        display: None,
-        position: None,
-        sizes: [None; 7],
-        inset: [None; 4],
-        margin: [None; 4],
-        flex_direction: None,
-        align_self: None,
-        padding: [None; 4],
-        gap: [None; 2],
-        borders: [None; 4],
-        radii: [None; 4],
-        flex_factors: [None; 2],
-        flex_wrap: None,
-        overflow: [None; 2],
-        alignment: [None; 2],
-        box_shadow: None,
-    };
+    let mut fields = test_fields();
     let mut style = [0u8; 0x60];
     style[0x40..0x44].copy_from_slice(&1u32.to_le_bytes());
     for (index, value) in [0.5f32, 0.25, 0.75, 1.0].into_iter().enumerate() {

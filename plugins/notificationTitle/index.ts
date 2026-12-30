@@ -74,10 +74,15 @@ function makeTitle(channel: Record<string, any> | undefined, message: Record<str
     const username = getDisplayName(guildId, message.author, message.member);
 
     let title = username;
-    if (message.type === MESSAGE_TYPE_REPLY && message.referenced_message?.author) {
-        const refAuthor = message.referenced_message.author;
-        const replyUsername = getDisplayName(guildId, refAuthor, message.referenced_message.member);
-        title = `${username} replying to ${replyUsername}`;
+    if (message.type === MESSAGE_TYPE_REPLY) {
+        const ref = message.message_reference;
+        const target = message.referenced_message === undefined && ref?.message_id
+            ? MessageStore.getMessage(ref.channel_id ?? message.channel_id, ref.message_id)
+            : message.referenced_message;
+        if (target?.author) {
+            const replyUsername = getDisplayName(guildId, target.author, target.member);
+            title = `${username} replying to ${replyUsername}`;
+        }
     }
 
     if (channel?.type !== CHANNEL_DM && (channel || guildId)) {
@@ -130,10 +135,24 @@ definePlugin({
     authors: [Devs.Kyuuhachi],
 
     gateway: {
-        "equicord:notification"({ channelId, messageId }: Equicord.MessageNotification) {
+        "equicord:notification"({ channelId, messageId, focused }: Equicord.MessageNotification) {
+            if (focused) return;
             const message = MessageStore.getMessage(channelId, messageId);
-            if (!message?.author) return;
+            if (!message?.author || (message.flags & 4096)) return;
             const channel = ChannelStore.getChannel(channelId);
+            const guildId = channel?.guild_id ?? message.guild_id;
+            if (guildId) {
+                const guild = GuildStore.getGuildSettings().find(entry => entry.guild_id === guildId);
+                const overrides = Array.isArray(guild?.channel_overrides) ? guild.channel_overrides : [];
+                const parent = channel?.parent_id && overrides.find((entry: any) => entry.channel_id === channel.parent_id);
+                const current = overrides.find((entry: any) => entry.channel_id === channelId);
+                let level = guild?.message_notifications;
+                for (const entry of [guild, parent, current]) {
+                    if (entry?.muted && !(Date.parse(entry.mute_config?.end_time) <= Date.now())) return;
+                    if (entry?.message_notifications != null && entry.message_notifications !== 3) level = entry.message_notifications;
+                }
+                if (level === 2) return;
+            }
 
             const title = makeTitle(channel, message);
             const body = formatBody(message);

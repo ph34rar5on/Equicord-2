@@ -1,8 +1,10 @@
 import { addChatBarButton } from "@api/ChatButtons";
+import { addMessageAccessory, removeMessageAccessory } from "@api/MessageAccessories";
 import { updateMessage } from "@api/MessageUpdater";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import { Devs } from "@utils/constants";
+import { insertTextIntoChatInputBox } from "@utils/discord";
 import { openModal, showAlert } from "@utils/modal";
 import definePlugin, { OptionType } from "@utils/types";
 import { getContextMessage } from "../viewRaw/messageContext";
@@ -21,7 +23,7 @@ const settings = definePluginSettings({
     savedPasswords: {
         type: OptionType.STRING,
         default: "password, Password",
-        description: "Saved Passwords (Seperated with a , )",
+        description: "Saved passwords, separated by commas",
     },
 });
 
@@ -142,11 +144,20 @@ async function buildEmbed(msg: Record<string, any> | undefined, revealed: string
     }
 }
 
-function openEncryptModal(channelId: string): void {
+function openEncryptModal(): void {
     let secret = "";
     let cover = "";
-    let password = settings.store.savedPasswords.split(",")[0]?.trim() || "password";
+    let password = "password";
     let noCover = false;
+    function valid() {
+        return !!secret && (noCover || /\S\s+\S/.test(cover));
+    }
+    function footer(): Equicord.CustomModalFooterButton[] {
+        return [
+            { id: "ic-cancel", label: "Cancel", variant: "secondary", action: "cancel" },
+            { id: "ic-send", label: "Send", variant: "primary", action: "send", disabled: !valid() },
+        ];
+    }
     const buildBody = (): Equicord.UiNode => ({
         type: "stack",
         gap: 8,
@@ -158,7 +169,7 @@ function openEncryptModal(channelId: string): void {
                 { type: "input", id: "ic-cover", value: cover, action: "cover" },
             ] as Equicord.UiNode[]),
             { type: "text", text: "Password" },
-            { type: "input", id: "ic-password", value: password, action: "password" },
+            { type: "input", id: "ic-password", value: password, sensitive: true, action: "password" },
             { type: "switch", id: "ic-no-cover", label: "Don't use a Cover", value: noCover, action: "no-cover" },
         ],
     });
@@ -166,29 +177,25 @@ function openEncryptModal(channelId: string): void {
         title: "Encrypt Message",
         size: "sm",
         body: buildBody(),
-        footer: [
-            { id: "ic-cancel", label: "Cancel", variant: "secondary", action: "cancel" },
-            { id: "ic-send", label: "Send", variant: "primary", action: "send" },
-        ],
+        footer: footer(),
         onAction(action, value) {
             if (action === "cancel") {
                 modal.close();
                 return;
             }
             if (action === "send") {
-                const words = cover.trim().split(/\s+/);
-                if (!secret || (!noCover && words.length < 2)) return;
+                if (!valid()) return;
                 const hidden = encodeStego(secret, password || "password");
-                const content = noCover ? hidden : `${words[0]}${hidden} ${words.slice(1).join(" ")}`;
+                const content = noCover ? hidden : cover.replace(/\S+/, word => word + hidden);
+                insertTextIntoChatInputBox(content);
                 modal.close();
-                void RestAPI.post({ url: `/channels/${channelId}/messages`, body: { content } });
                 return;
             }
             if (action === "secret") secret = value ?? "";
             if (action === "cover") cover = value ?? "";
             if (action === "password") password = value ?? "";
             if (action === "no-cover") noCover = value === "true";
-            modal.update({ body: buildBody() });
+            modal.update({ body: buildBody(), footer: footer() });
         },
     });
 }
@@ -203,7 +210,7 @@ definePlugin({
     messagePopoverButton: {
         icon: "icons/LockUnlocked.svg",
         render(message) {
-            if (message.author && !STEGO_RE.test(typeof message.content === "string" ? message.content : "")) return null;
+            if (typeof message.content !== "string" || !STEGO_RE.test(message.content)) return null;
             return {
                 label: "Decrypt Message",
                 icon: "icons/LockUnlocked.svg",
@@ -224,7 +231,7 @@ definePlugin({
                                     { type: "text", text: "Message with Encryption" },
                                     { type: "text", text: content },
                                     { type: "text", text: "Password" },
-                                    { type: "input", id: "ic-dec-password", value: "", action: "password" },
+                                    { type: "input", id: "ic-dec-password", value: password, sensitive: true, action: "password" },
                                 ],
                             },
                             footer: [
@@ -251,19 +258,24 @@ definePlugin({
     },
 
     start() {
+        addMessageAccessory("InvisibleChat", ({ message }) => {
+            if (typeof message.content !== "string" || !STEGO_RE.test(message.content)) return null;
+            return { type: "icon", icon: "icons/Lock.svg", size: 20, tooltip: "This message has a hidden message! (InvisibleChat)" };
+        });
         cleanups.push(
             addChatBarButton("invisible-chat", {
                 chat: "main",
                 icon: "icons/Lock.svg",
                 tooltip: "Encrypt Message",
                 onClick({ channelId }) {
-                    if (channelId) openEncryptModal(channelId);
+                    if (channelId) openEncryptModal();
                 },
             }),
         );
     },
 
     stop() {
+        removeMessageAccessory("InvisibleChat");
         for (const off of cleanups.splice(0)) off();
     },
 

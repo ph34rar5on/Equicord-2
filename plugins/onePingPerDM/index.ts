@@ -42,7 +42,19 @@ const settings = definePluginSettings({
 
 let selfId: string | null = null;
 const dmTypes = new Map<string, number>(); // 1 = DM, 3 = Group DM
-const unreadDms = new Set<string>();
+const unreadDms = new Map<string, string>();
+
+function trackUnread(channel: string, message: string) {
+    const latest = unreadDms.get(channel);
+    if (!latest || message.length > latest.length || (message.length === latest.length && message > latest))
+        unreadDms.set(channel, message);
+}
+
+function readThrough(channel: string, message?: string) {
+    const latest = unreadDms.get(channel);
+    if (!latest || !message || message.length > latest.length || (message.length === latest.length && message >= latest))
+        unreadDms.delete(channel);
+}
 
 function parseIgnored(): Set<string> {
     const out = new Set<string>();
@@ -58,13 +70,14 @@ function playNotificationIfForced(): void {
     playAudio("message1");
 }
 
-function hydrateFromStores(): void {
-    const me = UserStore.getCurrentUser();
-    if (typeof me?.id === "string") selfId = me.id;
-    for (const ch of ChannelStore.getChannels()) {
+function recordDms(channels: { id?: string; type?: number }[]): void {
+    for (const ch of channels) {
         if (typeof ch?.id === "string" && (ch.type === 1 || ch.type === 3)) {
             dmTypes.set(ch.id, ch.type);
         }
+    }
+    for (const { channel_id, message_id } of equicord.stores.unreadChannels()) {
+        if (dmTypes.has(channel_id)) trackUnread(channel_id, message_id);
     }
 }
 
@@ -78,7 +91,8 @@ definePlugin({
     settings,
 
     start() {
-        hydrateFromStores();
+        selfId = UserStore.getCurrentUser()?.id ?? null;
+        recordDms(ChannelStore.getChannels());
     },
 
     stop() {
@@ -89,16 +103,13 @@ definePlugin({
 
     gateway: {
         READY(data: { user?: { id?: string }; private_channels?: { id?: string; type?: number }[] }) {
-            if (typeof data?.user?.id === "string") selfId = data.user.id;
+            selfId = data?.user?.id ?? null;
             dmTypes.clear();
             unreadDms.clear();
-            if (Array.isArray(data?.private_channels)) {
-                for (const ch of data.private_channels) {
-                    if (typeof ch?.id === "string" && (ch.type === 1 || ch.type === 3)) {
-                        dmTypes.set(ch.id, ch.type);
-                    }
-                }
-            }
+            if (Array.isArray(data?.private_channels)) recordDms(data.private_channels);
+        },
+        READY_SUPPLEMENTAL(data: { lazy_private_channels?: { id?: string; type?: number }[] }) {
+            if (Array.isArray(data?.lazy_private_channels)) recordDms(data.lazy_private_channels);
         },
         CHANNEL_CREATE(ch: { id?: string; type?: number }) {
             if (typeof ch?.id === "string" && (ch.type === 1 || ch.type === 3)) {
@@ -116,8 +127,8 @@ definePlugin({
                 unreadDms.delete(ch.id);
             }
         },
-        MESSAGE_ACK(data: { channel_id?: string }) {
-            if (typeof data?.channel_id === "string") unreadDms.delete(data.channel_id);
+        MESSAGE_ACK(data: { channel_id: string; message_id?: string; ack_type?: number; read_state_type?: number }) {
+            if (!(data.ack_type ?? data.read_state_type)) readThrough(data.channel_id, data.message_id);
         },
     },
 
@@ -126,13 +137,15 @@ definePlugin({
             if (!msg?.channel_id || !msg?.author?.id) return;
             const currentUserId = selfId ?? (typeof UserStore.getCurrentUser()?.id === "string" ? String(UserStore.getCurrentUser()!.id) : null);
             if (currentUserId && msg.author.id === currentUserId) {
-                unreadDms.delete(msg.channel_id);
+                readThrough(msg.channel_id, msg.id);
                 return;
             }
             const chType = dmTypes.get(msg.channel_id) ?? ChannelStore.getChannel(msg.channel_id)?.type;
             if (chType !== 1 && chType !== 3) return;
             if (chType === 1 && settings.store.channelToAffect === "group_dm") return;
             if (chType === 3 && settings.store.channelToAffect === "user_dm") return;
+            const repeat = unreadDms.has(msg.channel_id);
+            trackUnread(msg.channel_id, msg.id ?? "");
             if (parseIgnored().has(msg.author.id)) {
                 playNotificationIfForced();
                 return;
@@ -151,21 +164,22 @@ definePlugin({
                 return;
             }
 
-            if (unreadDms.has(msg.channel_id)) {
-                // Suppress repeat audio pings on subsequent unread DM messages.
+            if (repeat) {
                 msg.flags = (Number(msg.flags) || 0) | SILENT_FLAG;
                 return msg;
             }
-            unreadDms.add(msg.channel_id);
             playNotificationIfForced();
         },
     },
 
     onBeforeRestRequest(req) {
-        // Reset unread throttle when Phoenix sends an ack for a DM channel.
-        if (req.method === "POST") {
-            const m = req.url.match(/\/channels\/([^/?#]+)\/messages\/[^/?#]+\/ack(?:\?|$)/);
-            if (m) unreadDms.delete(m[1]);
+        if (req.method !== "POST") return;
+        const ack = req.url.match(/\/channels\/([^/?#]+)\/messages\/([^/?#]+)\/ack(?:\?|$)/);
+        if (ack) readThrough(ack[1], ack[2]);
+        else if (/\/read-states\/ack-bulk(?:\?|$)/.test(req.url) && Array.isArray(req.body?.read_states)) {
+            for (const entry of req.body.read_states) {
+                if (entry?.message_id && !entry.read_state_type) readThrough(entry.channel_id, entry.message_id);
+            }
         }
     },
 });
