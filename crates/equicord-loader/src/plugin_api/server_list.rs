@@ -1326,7 +1326,6 @@ pub fn install(image: &Image) -> String {
     match badge_text(image) {
         Ok(found) => {
             let _ = BADGE_TEXT.set(found);
-            #[cfg(target_arch = "x86_64")]
             status.push(crate::patches::no_pending_count::install(image, found));
         }
         Err(err) => status.push(format!("badge count: {err}")),

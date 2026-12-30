@@ -97,7 +97,6 @@ pub mod native_audio;
 pub mod never_pause_previews;
 pub mod no_mosaic;
 pub mod no_onboarding_delay;
-#[cfg(target_arch = "x86_64")]
 pub mod no_pending_count;
 pub mod no_role_headers;
 pub mod no_rpc;
