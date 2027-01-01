@@ -2625,6 +2625,17 @@ impl Gpui {
 
     fn sized_raster(&self, asset: &str, size: [u64; 2], radius: f32, cover: bool, _animation_id: Option<u64>) -> Div {
         let mut layer = self.style(self.div(), |style| style.put(style.layout.size, size));
+        // Phoenix on macOS leaves GPUI with its empty HTTP client, so a web address never loads there. The loader
+        // downloads the image instead and redraws the view once it is ready.
+        #[cfg(target_os = "macos")]
+        let asset = if asset.starts_with("https://") {
+            let Some((asset, _)) = crate::plugin_api::notifications::loaded_image(asset) else {
+                return layer;
+            };
+            asset
+        } else {
+            asset
+        };
         let controls = &CONTROLS.get().unwrap().builders;
         let Ok(raster) = &controls.raster else {
             return layer;

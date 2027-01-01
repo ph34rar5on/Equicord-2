@@ -101,12 +101,7 @@ unsafe extern "C-unwind" fn child_detour(parent: *mut Div, icon: *const [u64; 4]
                 .is_some_and(|v| v == true);
             Some((url.to_owned(), size, solid))
         })?;
-        let asset = match loaded_image(&url) {
-            Some((asset, _)) => asset,
-            // The dialog's preview gives GPUI the address too, so an icon that shows there also shows here.
-            None if cfg!(target_os = "macos") => url.as_str(),
-            None => return None,
-        };
+        let (asset, _) = loaded_image(&url)?;
         let g = Gpui;
         let frame = g.style(g.flex(g.div()), |style| {
             style.px::<2>(style.layout.size, 40.0);
