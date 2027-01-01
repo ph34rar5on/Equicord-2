@@ -325,7 +325,7 @@ pub fn loaded_image(url: &str) -> Option<(&'static str, f32)> {
     let url = url.to_owned();
     std::thread::spawn(move || {
         let Some(asset) = image_asset(&url) else {
-            return;
+            return log("images: a linked image could not be downloaded or is not a PNG, JPEG, GIF or WebP");
         };
         let avatar = url.starts_with("https://cdn.discordapp.com/avatars/");
         REQUESTED

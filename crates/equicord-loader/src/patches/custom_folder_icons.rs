@@ -54,10 +54,18 @@ unsafe extern "C-unwind" fn render_detour(
     };
     let _restore = Restore(FOLDER.replace(id));
     // SAFETY: the trampoline takes the same seven arguments and returns the renderer's AnyElement.
-    unsafe {
+    let render = || unsafe {
         let original: Render = std::mem::transmute(RENDER.load(Ordering::Acquire));
         original(rail, index, item, a, b, c, cx)
+    };
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: the last argument is the rail's Context, which begins with its App reference.
+        let app = unsafe { (cx as *const *mut std::ffi::c_void).read() };
+        gpui::render_with_app(app, render)
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    render()
 }
 
 fn folder_background(id: u64, solid: bool) -> Option<[f32; 4]> {
@@ -93,7 +101,12 @@ unsafe extern "C-unwind" fn child_detour(parent: *mut Div, icon: *const [u64; 4]
                 .is_some_and(|v| v == true);
             Some((url.to_owned(), size, solid))
         })?;
-        let (asset, _) = loaded_image(&url)?;
+        let asset = match loaded_image(&url) {
+            Some((asset, _)) => asset,
+            // The dialog's preview gives GPUI the address too, so an icon that shows there also shows here.
+            None if cfg!(target_os = "macos") => url.as_str(),
+            None => return None,
+        };
         let g = Gpui;
         let frame = g.style(g.flex(g.div()), |style| {
             style.px::<2>(style.layout.size, 40.0);
@@ -260,6 +273,11 @@ pub fn install(image: &Image) -> String {
         let _ = unsafe { hook.remove() };
         return format!("custom_folder_icons: {err}");
     }
+    settings_model::on_change(|key| {
+        if key.starts_with("plugins.CustomFolderIcons.") {
+            gpui::redraw_workspace();
+        }
+    });
     format!(
         "custom_folder_icons: hooked folder icon at {:#x}",
         found.site - image.base

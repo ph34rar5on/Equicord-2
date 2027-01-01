@@ -3,7 +3,6 @@ use std::sync::OnceLock;
 
 use super::locate::{LivePatchTarget, read_u32};
 use crate::api::settings_model;
-use crate::utils::arm64;
 use crate::utils::flow::{self, Holder, Value};
 use crate::utils::image::{Bounded, Callees, Image, Slots};
 use crate::utils::ops::{Cond, Op, Target};
@@ -17,18 +16,53 @@ const SETTINGS: [&str; 2] = [
 static SITES: OnceLock<[LivePatchTarget; 2]> = OnceLock::new();
 
 /// Turns the jump over the badge of a zero count at `check` into one that is always taken.
-fn always(image: &Image, check: usize, skip: usize) -> Option<LivePatchTarget> {
+fn always(image: &Image, check: usize) -> Option<LivePatchTarget> {
     let orig_word = read_u32(image, check)?;
-    let enabled_word = if image.arm64 {
-        arm64::encode_b(check, skip)?
-    } else {
-        // `0f 84` to `90 e9`, both with the same displacement after them.
-        (orig_word & 0xffff == 0x840f).then_some((orig_word & 0xffff_0000) | 0xe990)?
-    };
-    Some(LivePatchTarget {
+    // `0f 84` to `90 e9`, both with the same displacement after them.
+    (orig_word & 0xffff == 0x840f).then_some(LivePatchTarget {
         site: check,
         orig_word,
-        enabled_word,
+        enabled_word: (orig_word & 0xffff_0000) | 0xe990,
+    })
+}
+
+/// Makes the function that fills in the row store a count of zero. On Apple silicon the guarded call only adds
+/// the count to the row's accessibility label, and the red pill reads the same field without a guard.
+fn zero_count(image: &Image, (start, before): (usize, usize), offset: i64) -> Option<LivePatchTarget> {
+    let mut stores = Vec::new();
+    for (site, builder) in image.branches(start, before, Callees::CALLS) {
+        let Some((entry, end)) = image.function_bounds(builder) else {
+            continue;
+        };
+        if entry != builder || !matches!(image.callers_within(builder, 1), Bounded::Within(calls) if calls == [site]) {
+            continue;
+        }
+        flow::walk_with_output::<()>(image, builder, end, |insn, state| {
+            if let Op::Store {
+                src,
+                pair: None,
+                mem,
+                size: 4,
+            } = insn.op
+                && state.operand(src) == Value::Argument(0)
+                && state.address(mem, 0)
+                    == (Value::Offset {
+                        from: Holder::Output,
+                        offset,
+                    })
+            {
+                stores.push(insn.at);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    let [site] = stores[..] else { return None };
+    let orig_word = read_u32(image, site)?;
+    Some(LivePatchTarget {
+        site,
+        orig_word,
+        // The stored register is the low five bits, and 31 is the zero register.
+        enabled_word: orig_word | 31,
     })
 }
 
@@ -92,12 +126,17 @@ fn locate(image: &Image, format: usize) -> Option<[LivePatchTarget; 2]> {
                         .into_iter()
                         .any(|render| image.callees(render, Callees::CALLS).contains(&format))
                 {
-                    return ControlFlow::Break((check, skip));
+                    return ControlFlow::Break((check, count));
                 }
                 ControlFlow::Continue(())
             });
-            if let Some((check, skip)) = found
-                && let Some(target) = always(image, check, skip)
+            if let Some((check, count)) = found
+                && let Value::Loaded { offset, .. } = count
+                && let Some(target) = if image.arm64 {
+                    zero_count(image, (start, site), offset)
+                } else {
+                    always(image, check)
+                }
                 && let Bounded::Within(calls) = image.callers_within(row, 1)
                 && calls == [site]
             {
@@ -117,7 +156,8 @@ fn apply() {
     for (target, key) in sites.iter().zip(SETTINGS) {
         let hide = enabled && settings_model::get_or(key, true);
         let word = if hide { target.enabled_word } else { target.orig_word };
-        // SAFETY: both words jump to the zero-count path, one only when the count is zero and one always.
+        // SAFETY: the other word jumps to the zero-count path always instead of only for zero, or stores zero
+        // instead of the count.
         if !unsafe { crate::utils::sys::write_code(target.site, &word.to_le_bytes()) } {
             crate::log(&format!("NoPendingCount: could not update {key}"));
         }
@@ -146,6 +186,7 @@ pub fn install(image: &Image, format: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::arm64;
     use crate::utils::pins::Pins;
 
     #[test]
@@ -163,15 +204,27 @@ mod tests {
             for target in [friends, messages] {
                 let site = target.site;
                 if image.arm64 {
-                    let arm64::Ins::Cbz {
-                        nonzero: false,
-                        target: skip,
-                        ..
+                    let arm64::Ins::Store {
+                        rt,
+                        rn,
+                        offset,
+                        size: 4,
+                        mode,
+                        simd: false,
                     } = arm64::decode(target.orig_word, site)
                     else {
-                        panic!("{var}: {:#x} is not a cbz", target.orig_word);
+                        panic!("{var}: {:#x} is not a store", target.orig_word);
                     };
-                    assert_eq!(arm64::decode(target.enabled_word, site), arm64::Ins::B(skip));
+                    assert_ne!(rt, 31);
+                    let zeroed = arm64::Ins::Store {
+                        rt: 31,
+                        rn,
+                        offset,
+                        size: 4,
+                        mode,
+                        simd: false,
+                    };
+                    assert_eq!(arm64::decode(target.enabled_word, site), zeroed);
                     continue;
                 }
                 use iced_x86::{Code, Decoder, DecoderOptions};
